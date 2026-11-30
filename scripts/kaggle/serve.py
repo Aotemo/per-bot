@@ -15,6 +15,8 @@ Then set OLLAMA_URL and OLLAMA_API_KEY in the bot's .env and restart it.
 
 import http.client
 import io
+import json
+import math
 import os
 import re
 import secrets
@@ -29,11 +31,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CHAT_MODEL = "qwen3.6:35b-a3b"
 EMBEDDING_MODEL = "bge-m3"
+RERANKER_MODEL = "BAAI/bge-reranker-v2-m3"
+ENABLE_RERANKER = os.environ.get("ENABLE_RERANKER", "1") != "0"
 CONTEXT_TOKENS = 32768
 OLLAMA_PORT = 11434
 PROXY_PORT = 8000
 MODELS_DIR = "/tmp/ollama-models"
 LOG_DIR = "/tmp/per_bot"
+_RERANKER = None
+_RERANKER_LOCK = threading.Lock()
 
 
 def secret(name):
@@ -113,10 +119,47 @@ def pull_and_warm_up():
     subprocess.run(["ollama", "ps"], env={**os.environ, "OLLAMA_HOST": f"127.0.0.1:{OLLAMA_PORT}"})
 
 
+def load_reranker():
+    global _RERANKER
+    if not ENABLE_RERANKER:
+        return
+    print(f"Loading reranker {RERANKER_MODEL}", flush=True)
+    try:
+        import torch
+        from sentence_transformers import CrossEncoder
+    except ImportError:
+        run([sys.executable, "-m", "pip", "install", "-q", "sentence-transformers"])
+        import torch
+        from sentence_transformers import CrossEncoder
+
+    _RERANKER = CrossEncoder(RERANKER_MODEL, max_length=1024, activation_fn=torch.nn.Sigmoid())
+    _RERANKER.predict([("warm up", "warm up")])
+
+
+def run_rerank(query, documents, top_n):
+    if _RERANKER is None or not documents:
+        return []
+    pairs = [(query, doc) for doc in documents]
+    with _RERANKER_LOCK:
+        probs = _RERANKER.predict(pairs)
+    scored = [{"index": idx, "relevance_score": float(val)} for idx, val in enumerate(probs)]
+    scored.sort(key=lambda item: item["relevance_score"], reverse=True)
+    limit = min(max(int(top_n or len(documents)), 1), len(documents))
+    return scored[:limit]
+
+
 def start_auth_proxy(api_key):
     expected = f"Bearer {api_key}"
 
     class Proxy(BaseHTTPRequestHandler):
+        def _send_json(self, status, data):
+            payload = json.dumps(data).encode("utf-8")
+            self.send_response(status)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
         def _forward(self):
             if not secrets.compare_digest(self.headers.get("authorization", ""), expected):
                 self.send_response(401)
@@ -124,6 +167,20 @@ def start_auth_proxy(api_key):
                 return
             length = int(self.headers.get("content-length") or 0)
             body = self.rfile.read(length) if length else None
+            if self.command == "POST" and self.path in ("/api/rerank", "/v1/rerank", "/rerank"):
+                if _RERANKER is None:
+                    self._send_json(503, {"error": "reranker is disabled"})
+                    return
+                try:
+                    req = json.loads(body.decode("utf-8") if body else "{}")
+                    query = str(req.get("query", ""))
+                    documents = req.get("documents") or req.get("texts") or []
+                    top_n = req.get("top_n", len(documents))
+                    results = run_rerank(query, [str(d) for d in documents], top_n)
+                    self._send_json(200, {"model": RERANKER_MODEL, "results": results})
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
             connection = http.client.HTTPConnection("127.0.0.1", OLLAMA_PORT, timeout=900)
             connection.request(
                 self.command,
@@ -188,13 +245,18 @@ def main():
     install_ollama()
     ollama = start_ollama()
     pull_and_warm_up()
+    load_reranker()
     start_auth_proxy(api_key)
     tunnel, url = start_tunnel(secret("CLOUDFLARE_TUNNEL_TOKEN"))
     subprocess.run(["nvidia-smi", "--query-gpu=name,memory.used,memory.total", "--format=csv"])
 
     print(f"\nReady in {time.time() - started:.0f}s. Put these in the bot's .env and restart it:", flush=True)
     print(f"OLLAMA_URL={url}")
-    print(f"OLLAMA_API_KEY={api_key}\n", flush=True)
+    print(f"OLLAMA_API_KEY={api_key}")
+    if _RERANKER is not None:
+        print(f"RERANKER_URL={url}/api/rerank")
+        print(f"RERANKER_API_KEY={api_key}")
+    print("", flush=True)
 
     while True:
         time.sleep(300)

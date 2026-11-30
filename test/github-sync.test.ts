@@ -60,4 +60,46 @@ describe("git repository sync", () => {
     const result = await sync.sync("owner/demo");
     expect(result.changedFiles.map((file) => file.path)).toEqual(["README.md"]);
   });
+
+  it("syncs only prose docs for indexing while supporting direct listFiles, grep, and readFile on code", async () => {
+    const base = tempDir();
+    const origin = join(base, "origin");
+    execFileSync("git", ["init", "-b", "main", origin]);
+    execFileSync("git", ["-C", origin, "config", "user.email", "test@example.com"]);
+    execFileSync("git", ["-C", origin, "config", "user.name", "Test"]);
+    writeFileSync(join(origin, "README.md"), "# Demo\n");
+    writeFileSync(join(origin, "package-lock.json"), '{"name":"demo","secret":"ignored"}\n');
+    writeFileSync(
+      join(origin, "index.ts"),
+      "export function computeAnswer(x: number) {\n  return x * 42;\n}\n",
+    );
+    execFileSync("git", ["-C", origin, "add", "."]);
+    execFileSync("git", ["-C", origin, "commit", "-m", "initial"]);
+
+    const sync = createGitRepositorySync({
+      cloneRoot: join(base, "clones"),
+      resolveCloneUrl: () => origin,
+    });
+
+    const synced = await sync.sync("owner/demo");
+    expect(synced.changedFiles.map((f) => f.path)).toEqual(["README.md"]);
+
+    const listed = await sync.listFiles?.("owner/demo");
+    expect(listed?.files).toEqual(["README.md", "index.ts"]);
+
+    const grepRes = await sync.grep?.("owner/demo", "computeAnswer");
+    expect(grepRes?.matches).toHaveLength(1);
+    expect(grepRes?.matches[0]).toMatchObject({ path: "index.ts", line: 1 });
+
+    // Lockfiles are ignored by grep too.
+    const lockGrep = await sync.grep?.("owner/demo", "ignored");
+    expect(lockGrep?.matches).toHaveLength(0);
+
+    const readRes = await sync.readFile?.("owner/demo", "index.ts", { startLine: 2, endLine: 3 });
+    expect(readRes?.startLine).toBe(2);
+    expect(readRes?.endLine).toBe(3);
+    expect(readRes?.content).toContain("2 |   return x * 42;");
+
+    await expect(sync.readFile?.("owner/demo", "../secret.txt")).rejects.toThrow(/escapes/);
+  });
 });

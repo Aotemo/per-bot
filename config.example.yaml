@@ -13,6 +13,8 @@ bot:
   # For codebuddy-cli: any model supported by `codebuddy --model` (e.g. hy4flash-free, deepseek-v4.1-flash, glm-5.3)
   chatModel: qwen3.6:35b-a3b
   embeddingModel: bge-m3
+  # Optional cross-encoder reranker model (used when RERANKER_URL is set in .env)
+  rerankerModel: BAAI/bge-reranker-v2-m3
   # Ollama num_ctx for chat requests
   contextTokens: 32768
   # Optional settings when chatProvider is "codebuddy-cli"
@@ -28,6 +30,19 @@ rateLimit:
 memory:
   proposalTtlDays: 7
   extractionIdleMinutes: 30
+
+# Optional: override built-in system prompts and rolling compaction window
+# prompts:
+#   system: |
+#     You are the personal assistant of the Owner...
+#   extraction: |
+#     You extract durable, public facts or preferences...
+#   summary: |
+#     You summarize earlier turns of a conversation...
+#
+# conversation:
+#   maxHistoryMessages: 20
+#   recentMessagesToKeep: 12
 
 storage:
   database: ./data/per_bot.db

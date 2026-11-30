@@ -145,4 +145,48 @@ describe("config chatProvider", () => {
       timeoutMs: 60_000,
     });
   });
+
+  it("applies default prompts, conversation settings, and internal API port", () => {
+    const config = loadWithBotSection(
+      ["chatProvider: codebuddy-cli", "chatModel: hy4flash-free", "embeddingModel: bge-m3"],
+      {},
+    );
+    expect(config.prompts.system).toContain("personal assistant of the Owner");
+    expect(config.conversation).toEqual({
+      maxHistoryMessages: 20,
+      recentMessagesToKeep: 12,
+    });
+    expect(config.internalApi).toEqual({ port: 3801, secret: undefined });
+  });
+
+  it("rejects conversation config where recentMessagesToKeep >= maxHistoryMessages", () => {
+    const dir = mkdtempSync(join(tmpdir(), "per-bot-config-"));
+    tempDirs.push(dir);
+    const configPath = join(dir, "config.yaml");
+    writeFileSync(
+      configPath,
+      [
+        "owner:",
+        "  openId: ou_owner",
+        "repositories: []",
+        "bot:",
+        "  chatProvider: codebuddy-cli",
+        "  chatModel: hy4flash-free",
+        "  embeddingModel: bge-m3",
+        "conversation:",
+        "  maxHistoryMessages: 10",
+        "  recentMessagesToKeep: 10",
+        "storage:",
+        "  database: ./data/per_bot.db",
+        "",
+      ].join("\n"),
+    );
+    expect(() =>
+      loadConfig({
+        CONFIG_PATH: configPath,
+        FEISHU_APP_ID: "cli_test",
+        FEISHU_APP_SECRET: "secret",
+      }),
+    ).toThrow(/recentMessagesToKeep/);
+  });
 });

@@ -1,5 +1,11 @@
 node_modules/
+web/dist/
+admin/internal/server/dist/*
+!admin/internal/server/dist/.gitkeep
+bin/
 data/
 .env
 config.yaml
 *.log
+__pycache__/
+*.pyc

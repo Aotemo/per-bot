@@ -1,5 +1,8 @@
-import { extname } from "node:path";
+import { execFileSync } from "node:child_process";
+import { basename, extname } from "node:path";
 import { inflateSync } from "node:zlib";
+
+export const MAX_INDEXABLE_FILE_BYTES = 512 * 1024;
 
 const SUPPORTED_EXTENSIONS = new Set([
   // Markdown
@@ -49,6 +52,46 @@ const SUPPORTED_EXTENSIONS = new Set([
   ".pdf",
 ]);
 
+const IGNORED_DIRECTORIES = new Set([
+  "node_modules",
+  "dist",
+  "build",
+  "out",
+  "coverage",
+  "vendor",
+  "third_party",
+  "target",
+  "bin",
+  ".git",
+  ".next",
+  ".nuxt",
+  ".svelte-kit",
+  "__pycache__",
+  ".venv",
+  "venv",
+]);
+
+const IGNORED_BASENAMES = new Set([
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+  "bun.lock",
+  "bun.lockb",
+  "npm-shrinkwrap.json",
+  "go.sum",
+  "cargo.lock",
+  "gemfile.lock",
+  "poetry.lock",
+  "composer.lock",
+  "pipfile.lock",
+  "flake.lock",
+  "uv.lock",
+]);
+
+const IGNORED_FILE_PATTERNS = [/\.min\.[^/]+$/i, /\.bundle\.[^/]+$/i, /\.map$/i, /\.snap$/i];
+
+const REPOSITORY_PROSE_EXTENSIONS = new Set([".md", ".mdx", ".markdown", ".txt", ".pdf"]);
+
 export type TextChunk = {
   content: string;
   startLine: number;
@@ -58,6 +101,64 @@ export type TextChunk = {
 export function isSupportedFileName(fileName: string): boolean {
   const ext = extname(fileName).toLowerCase();
   return SUPPORTED_EXTENSIONS.has(ext);
+}
+
+/**
+ * Returns whether a repository-relative path should be indexed into the Knowledge Base.
+ * Filters out lockfiles, generated build directories, and minified bundles.
+ */
+export function shouldIndexRepositoryPath(relPath: string): boolean {
+  const normalized = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!normalized || !isSupportedFileName(normalized)) {
+    return false;
+  }
+  const segments = normalized.split("/");
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    const dir = (segments[i] ?? "").toLowerCase();
+    if (IGNORED_DIRECTORIES.has(dir)) {
+      return false;
+    }
+  }
+  const base = basename(normalized).toLowerCase();
+  if (IGNORED_BASENAMES.has(base)) {
+    return false;
+  }
+  for (const pattern of IGNORED_FILE_PATTERNS) {
+    if (pattern.test(base)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Scheme A split: only repository prose documentation (.md/.txt/.pdf) is embedded into the
+ * vector/FTS Knowledge Base; source code files stay on disk and are searched via git grep.
+ */
+export function isRepositoryProseDoc(relPath: string): boolean {
+  if (!shouldIndexRepositoryPath(relPath)) {
+    return false;
+  }
+  return REPOSITORY_PROSE_EXTENSIONS.has(extname(relPath).toLowerCase());
+}
+
+/** Rejects binary payloads, oversized blobs, or single-line minified bundles. */
+export function isIndexableTextContent(content: string): boolean {
+  if (!content || content.trim().length === 0) {
+    return false;
+  }
+  if (Buffer.byteLength(content, "utf8") > MAX_INDEXABLE_FILE_BYTES) {
+    return false;
+  }
+  if (content.includes("\0")) {
+    return false;
+  }
+  const lines = content.split("\n");
+  const avgLineLen = content.length / Math.max(1, lines.length);
+  if (content.length > 4000 && avgLineLen > 600) {
+    return false;
+  }
+  return true;
 }
 
 export function extractDocumentText(fileName: string, buffer: Buffer): string {
@@ -72,6 +173,20 @@ function extractPdfText(buffer: Buffer): string {
   const raw = buffer.toString("latin1");
   if (!raw.startsWith("%PDF-")) {
     return buffer.toString("utf8");
+  }
+
+  // Prefer poppler's pdftotext when installed (handles CJK CIDFont, ToUnicode, and modern layouts).
+  try {
+    const extracted = execFileSync("pdftotext", ["-layout", "-", "-"], {
+      input: buffer,
+      maxBuffer: 10 * 1024 * 1024,
+      stdio: ["pipe", "pipe", "ignore"],
+    }).toString("utf8");
+    if (extracted.trim().length > 0) {
+      return extracted.trim();
+    }
+  } catch {
+    // Fall back to lightweight stream parser when pdftotext is unavailable or PDF is synthetic.
   }
 
   const fragments: string[] = [];

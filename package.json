@@ -15,7 +15,10 @@
     "typecheck": "tsc --noEmit",
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
-    "check": "npm run typecheck && npm run lint"
+    "check": "npm run typecheck && npm run lint",
+    "web:dev": "npm --prefix web run dev",
+    "web:build": "npm --prefix web run build",
+    "admin:build": "bash scripts/build-admin.sh"
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "^1.77.0",

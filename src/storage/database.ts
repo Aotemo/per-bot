@@ -16,6 +16,7 @@ export function openStorage(path: string): Storage {
   loadSqliteVec(db);
   db.pragma("journal_mode = WAL");
   db.pragma("foreign_keys = ON");
+  db.pragma("busy_timeout = 5000");
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS bot_meta (
@@ -96,11 +97,26 @@ export function openStorage(path: string): Storage {
       content TEXT NOT NULL,
       start_line INTEGER NOT NULL,
       end_line INTEGER NOT NULL,
+      section_path TEXT,
+      has_embedding INTEGER NOT NULL DEFAULT 1,
       embedding BLOB NOT NULL
     );
 
     CREATE INDEX IF NOT EXISTS idx_document_chunks_doc
       ON document_chunks(document_id);
+
+    CREATE VIRTUAL TABLE IF NOT EXISTS document_chunks_fts USING fts5(
+      search_text,
+      chunk_id UNINDEXED,
+      document_id UNINDEXED,
+      tokenize = 'unicode61'
+    );
+
+    CREATE TRIGGER IF NOT EXISTS trg_document_chunks_ad
+    AFTER DELETE ON document_chunks
+    BEGIN
+      DELETE FROM document_chunks_fts WHERE chunk_id = old.id;
+    END;
 
     CREATE TABLE IF NOT EXISTS index_jobs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -165,6 +181,18 @@ export function openStorage(path: string): Storage {
   }
   if (!indexJobColumns.has("notify_topic_id")) {
     db.exec("ALTER TABLE index_jobs ADD COLUMN notify_topic_id TEXT");
+  }
+
+  const chunkColumns = new Set(
+    (db.prepare("PRAGMA table_info(document_chunks)").all() as Array<{ name: string }>).map(
+      (column) => column.name,
+    ),
+  );
+  if (!chunkColumns.has("section_path")) {
+    db.exec("ALTER TABLE document_chunks ADD COLUMN section_path TEXT");
+  }
+  if (!chunkColumns.has("has_embedding")) {
+    db.exec("ALTER TABLE document_chunks ADD COLUMN has_embedding INTEGER NOT NULL DEFAULT 1");
   }
 
   return {

@@ -454,6 +454,9 @@ describe("bot core — model availability and rate limiting (#5)", () => {
       search("c3"),
       search("c4"),
       search("c5"),
+      search("c6"),
+      search("c7"),
+      search("c8"),
       { text: "根据已有信息的回答。" },
     ]);
 
@@ -685,7 +688,11 @@ function createLocalGitRepo(): { repoDir: string; workDir: string } {
   execFileSync("git", ["-C", repoDir, "config", "user.email", "test@example.com"]);
   execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"]);
   writeFileSync(join(repoDir, "README.md"), "# Demo Repo\nLine 2: uses port 9090.\n");
-  writeFileSync(join(repoDir, "old.ts"), "export const legacy = true;\n");
+  writeFileSync(join(repoDir, "old-guide.md"), "# Legacy\nlegacy mode enabled.\n");
+  writeFileSync(
+    join(repoDir, "app.ts"),
+    "export const DEFAULT_TIMEOUT_MS = 4500;\nexport function greet() {\n  return 'hi';\n}\n",
+  );
   execFileSync("git", ["-C", repoDir, "add", "."]);
   execFileSync("git", ["-C", repoDir, "commit", "-m", "initial"]);
   return { repoDir, workDir };
@@ -743,21 +750,74 @@ describe("bot core — Repository sync from private GitHub repos (#7)", () => {
     await bot.tick();
     expect(llm.embedCalls.length).toBe(initialEmbeds + 1); // only +1 from the search query
 
-    // Modify README.md and delete old.ts, then advance past 1 hour
+    // Modify README.md and delete old-guide.md, then advance past 1 hour
     writeFileSync(join(repoDir, "README.md"), "# Demo Repo\nLine 2: updated port 9091.\n");
-    unlinkSync(join(repoDir, "old.ts"));
+    unlinkSync(join(repoDir, "old-guide.md"));
     execFileSync("git", ["-C", repoDir, "add", "-A"]);
-    execFileSync("git", ["-C", repoDir, "commit", "-m", "update readme and delete old"]);
+    execFileSync("git", ["-C", repoDir, "commit", "-m", "update readme and delete old guide"]);
 
     clock.advance(31 * 60 * 1000);
     await bot.tick();
-    // Only the 1 changed file (README.md) is re-indexed
+    // Only the 1 changed prose doc (README.md) is re-indexed; app.ts is never embedded
     expect(llm.embedCalls.length).toBe(initialEmbeds + 2);
 
     // Deleted file is no longer returned by search
     await bot.handle(privateMessage({ messageId: "om_q2", text: "legacy 还在吗？" }));
     const toolMsg = llm.requests.at(-1)?.messages.find((m) => m.role === "tool");
     expect(toolMsg?.content).not.toContain("legacy");
+  });
+
+  it("searches repository source code directly with grep_code and read_repo_file without embeddings", async () => {
+    const { repoDir, workDir } = createLocalGitRepo();
+    const repoName = "Aotemo/demo-repo";
+    const gitSync = createGitRepositorySync({
+      cloneRoot: workDir,
+      resolveCloneUrl: () => repoDir,
+    });
+
+    const { bot, feishu, llm } = buildBot(
+      [
+        {
+          toolCall: {
+            id: "c_list",
+            name: "list_repo_files",
+            arguments: { repo: repoName },
+          },
+        },
+        {
+          toolCall: {
+            id: "c_grep",
+            name: "grep_code",
+            arguments: { query: "DEFAULT_TIMEOUT_MS" },
+          },
+        },
+        {
+          toolCall: {
+            id: "c_read",
+            name: "read_repo_file",
+            arguments: { repo: repoName, path: "app.ts", startLine: 1, endLine: 4 },
+          },
+        },
+        { text: "默认超时是 4500ms。" },
+      ],
+      {
+        settings: { repositories: [repoName] },
+        repositorySync: gitSync,
+      },
+    );
+
+    await bot.tick();
+    const embedsBeforeChat = llm.embedCalls.length;
+    expect(embedsBeforeChat).toBe(2); // README.md + old-guide.md only, not app.ts
+
+    // Even if embedding fails, grep_code + read_repo_file work directly on disk.
+    llm.failEmbedMarker = "DEFAULT_TIMEOUT_MS";
+    await bot.handle(privateMessage({ messageId: "om_code_q", text: "默认超时是多少？" }));
+
+    expect(llm.embedCalls.length).toBe(embedsBeforeChat);
+    const reply = feishu.replies.at(-1)?.text ?? "";
+    expect(reply).toContain("4500ms");
+    expect(reply).toContain("https://github.com/Aotemo/demo-repo/blob/main/app.ts#L1-L4");
   });
 
   it("queues repository indexing while LLM is offline and completes once it returns", async () => {

@@ -6,8 +6,17 @@ import type {
   Sender,
 } from "../domain/inbound";
 import {
-  chunkText,
+  buildFtsQuery,
+  chunkDocument,
+  extractMarkdownHeadings,
+  findMarkdownSectionRange,
+  formatEmbeddingText,
+  normalizeForFts,
+  type StructuredChunk,
+} from "../knowledge/chunker";
+import {
   extractDocumentText,
+  isRepositoryProseDoc,
   isSupportedFileName,
   serializeEmbedding,
 } from "../knowledge/documents";
@@ -15,6 +24,14 @@ import type { Clock } from "../ports/clock";
 import type { FeishuPort, GroupMember } from "../ports/feishu";
 import type { ChatMessage, LlmPort, ToolDefinition } from "../ports/llm";
 import type { RepositorySyncPort } from "../ports/repository-sync";
+import type { RerankerPort } from "../ports/reranker";
+import {
+  DEFAULT_EXTRACTION_SYSTEM_PROMPT,
+  DEFAULT_MAX_HISTORY_MESSAGES,
+  DEFAULT_RECENT_MESSAGES_TO_KEEP,
+  DEFAULT_SUMMARY_SYSTEM_PROMPT,
+  DEFAULT_SYSTEM_PROMPT,
+} from "../prompts";
 import type { Storage } from "../storage/database";
 
 export type RateLimitSettings = {
@@ -27,6 +44,17 @@ export type MemorySettings = {
   extractionIdleMinutes: number;
 };
 
+export type PromptsSettings = {
+  system: string;
+  extraction: string;
+  summary: string;
+};
+
+export type ConversationSettings = {
+  maxHistoryMessages: number;
+  recentMessagesToKeep: number;
+};
+
 export type BotSettings = {
   ownerOpenId: string;
   chatModel: string;
@@ -34,6 +62,8 @@ export type BotSettings = {
   syncIntervalMs?: number;
   rateLimit?: RateLimitSettings;
   memory?: MemorySettings;
+  prompts?: PromptsSettings;
+  conversation?: ConversationSettings;
 };
 
 export type BotDependencies = {
@@ -42,21 +72,54 @@ export type BotDependencies = {
   feishu: FeishuPort;
   llm: LlmPort;
   repositorySync: RepositorySyncPort;
+  reranker?: RerankerPort;
   clock: Clock;
+};
+
+export type BotReloadInput = {
+  settings: BotSettings;
+  llm?: LlmPort;
+  repositorySync?: RepositorySyncPort;
+  reranker?: RerankerPort | undefined;
+};
+
+export type BotStatus = {
+  chatModel: string;
+  queueDepth: number;
+  tickRunning: boolean;
+  lastTickAt: number | null;
+};
+
+export type RepoSyncSummary = {
+  synced: string[];
+  failures: Array<{ repo: string; error: string }>;
 };
 
 export type Bot = {
   handle(event: InboundEvent): Promise<void>;
   tick(): Promise<void>;
+  reload(next: BotReloadInput): void;
+  syncProposalCard(proposalId: number): Promise<boolean>;
+  syncRepositoriesNow(): Promise<RepoSyncSummary>;
+  processIndexJobsNow(): Promise<void>;
+  extractConversation(topicId: string): Promise<{ proposalsCreated: number }>;
+  getStatus(): BotStatus;
 };
 
 const GROUP_CACHE_TTL_MS = 10 * 60 * 1000;
 const DEFAULT_SYNC_INTERVAL_MS = 60 * 60 * 1000;
 const DEFAULT_RATE_LIMIT: RateLimitSettings = { maxRequests: 10, windowSeconds: 60 };
 const DEFAULT_MEMORY_SETTINGS: MemorySettings = { proposalTtlDays: 7, extractionIdleMinutes: 30 };
-const MAX_TOOL_ROUNDS = 5;
-const MAX_HISTORY_MESSAGES = 20;
-const RECENT_MESSAGES_TO_KEEP = 12;
+const DEFAULT_PROMPTS: PromptsSettings = {
+  system: DEFAULT_SYSTEM_PROMPT,
+  extraction: DEFAULT_EXTRACTION_SYSTEM_PROMPT,
+  summary: DEFAULT_SUMMARY_SYSTEM_PROMPT,
+};
+const DEFAULT_CONVERSATION: ConversationSettings = {
+  maxHistoryMessages: DEFAULT_MAX_HISTORY_MESSAGES,
+  recentMessagesToKeep: DEFAULT_RECENT_MESSAGES_TO_KEEP,
+};
+const MAX_TOOL_ROUNDS = 8;
 const MAX_EXTRACTION_MESSAGES = 60;
 const EMBED_BATCH_SIZE = 16;
 const NO_PERMISSION_REPLY = "Sorry, you do not have permission to use this bot.";
@@ -66,45 +129,117 @@ const THINKING_REPLY = "Thinking...";
 const NO_ANSWER_REPLY = "Sorry, I could not produce an answer. Please try rephrasing.";
 const DOCS_GROUP_REPLY = "Use /docs in a private chat with the bot to manage your documents.";
 
-const SYSTEM_PROMPT = [
-  "You are the personal assistant of the Owner, speaking on their behalf to people who talk to the bot.",
-  "Never pretend to be the Owner: refer to the Owner in the third person when it matters.",
-  "Answer in the language the user asked in.",
-  "Use search_knowledge_base before answering factual questions about the Owner's work, documents, or code.",
-  "Do not call search_knowledge_base for casual greetings or small talk.",
-  "When you use search_knowledge_base, cite the document filename or repository link.",
-  "When the current speaker states a durable, public fact or preference about themselves, call propose_memory(fact).",
-  "All Memories are public: never propose sensitive personal information (family, health, credentials, passwords, financial details, etc.).",
-  "If you cannot answer from the Knowledge Base and Memories, say you do not know and call escalate_to_owner instead of guessing.",
-  "Never @-mention the Owner in a group chat.",
-].join("\n");
-
-const EXTRACTION_SYSTEM_PROMPT = [
-  "You extract durable, public facts or preferences from a Conversation for Memory Proposals.",
-  "Rules:",
-  "1. Attribute each fact ONLY to the User who stated it about themselves. Never attribute claims made about someone else.",
-  "2. All Memories are public: NEVER extract sensitive personal information (family, health, credentials, passwords, financial details, addresses, etc.).",
-  "3. Compare against each speaker's existing Memories. If a new fact updates or conflicts with an existing Memory, output op='update' with that memoryId; otherwise output op='add'.",
-  '4. Respond with JSON only: {"proposals": [{"speakerOpenId": "...", "op": "add"|"update", "memoryId": number|null, "fact": "..."}]}.',
-].join("\n");
-
-const SUMMARY_SYSTEM_PROMPT = [
-  "You summarize earlier turns of a conversation so the assistant keeps context after older messages are compacted.",
-  "Preserve key facts, decisions, questions, document/repository references, and unresolved items.",
-  "If an existing summary is provided, merge the new messages into it concisely without dropping important earlier details.",
-  "Write in the language of the conversation. Output only the summary text.",
-].join("\n");
-
 const SEARCH_KB_TOOL: ToolDefinition = {
   name: "search_knowledge_base",
   description:
-    "Search the Knowledge Base (Repositories, Owner Documents, and Promoted documents) for relevant context.",
+    "Search indexed prose documents (repository Markdown/PDF/TXT docs, Owner Documents, and Promoted documents) for conceptual or factual context.",
   parameters: {
     type: "object",
     properties: {
       query: { type: "string", description: "The search query" },
     },
     required: ["query"],
+  },
+};
+
+const LIST_DOCUMENTS_TOOL: ToolDefinition = {
+  name: "list_documents",
+  description:
+    "List available Knowledge Base documents (and their Markdown heading outlines) to discover what documents exist before reading them.",
+  parameters: {
+    type: "object",
+    properties: {
+      kind: {
+        type: "string",
+        description: "Optional filter: 'owner', 'promoted', 'repository', or 'supplementary'",
+      },
+      query: {
+        type: "string",
+        description: "Optional filename or title filter substring",
+      },
+    },
+  },
+};
+
+const READ_DOCUMENT_TOOL: ToolDefinition = {
+  name: "read_document",
+  description:
+    "Read a specific section or line range (up to 150 lines) of a Knowledge Base document by documentId or name. Ideal for summarizing, comparing, or reading complete sections.",
+  parameters: {
+    type: "object",
+    properties: {
+      documentId: { type: "number", description: "Numeric document ID from list_documents" },
+      name: { type: "string", description: "Document filename or path (if documentId omitted)" },
+      section: {
+        type: "string",
+        description: "Optional Markdown heading title or breadcrumb to read that entire section",
+      },
+      startLine: { type: "number", description: "1-based start line (default 1)" },
+      endLine: { type: "number", description: "1-based inclusive end line (max 150 lines)" },
+    },
+  },
+};
+
+const LIST_REPO_FILES_TOOL: ToolDefinition = {
+  name: "list_repo_files",
+  description:
+    "List tracked files in a configured GitHub repository clone (optionally filtered by pathPrefix).",
+  parameters: {
+    type: "object",
+    properties: {
+      repo: {
+        type: "string",
+        description: "Repository name (owner/repo). Optional if only one repository is configured.",
+      },
+      pathPrefix: {
+        type: "string",
+        description: "Optional directory or path prefix (e.g. 'src/bot/')",
+      },
+    },
+  },
+};
+
+const GREP_CODE_TOOL: ToolDefinition = {
+  name: "grep_code",
+  description:
+    "Search source code and files in configured GitHub repositories using git grep (case-insensitive). Returns matching lines with file paths and line numbers.",
+  parameters: {
+    type: "object",
+    properties: {
+      query: { type: "string", description: "Literal text (or regex when isRegex=true) to search" },
+      repo: {
+        type: "string",
+        description: "Optional repository name (owner/repo); omit to search all configured repos.",
+      },
+      pathPrefix: {
+        type: "string",
+        description: "Optional path prefix to narrow the search (e.g. 'src/')",
+      },
+      isRegex: {
+        type: "boolean",
+        description: "Set true to treat query as an extended regular expression (default false).",
+      },
+    },
+    required: ["query"],
+  },
+};
+
+const READ_REPO_FILE_TOOL: ToolDefinition = {
+  name: "read_repo_file",
+  description:
+    "Read a specific line range (up to 150 lines) of a file from a configured GitHub repository clone.",
+  parameters: {
+    type: "object",
+    properties: {
+      repo: {
+        type: "string",
+        description: "Repository name (owner/repo). Optional if only one repository is configured.",
+      },
+      path: { type: "string", description: "Repository-relative file path (e.g. 'src/config.ts')" },
+      startLine: { type: "number", description: "1-based start line (default 1)" },
+      endLine: { type: "number", description: "1-based inclusive end line (max 150 lines)" },
+    },
+    required: ["path"],
   },
 };
 
@@ -135,30 +270,42 @@ const ESCALATE_TOOL: ToolDefinition = {
 };
 
 type SearchHit = {
+  chunk_id: number;
   document_id: number;
   kind: string;
   name: string;
   repo_name: string | null;
   repo_branch: string | null;
   file_path: string | null;
+  section_path: string | null;
   content: string;
   start_line: number;
   end_line: number;
-  distance: number;
+  score: number;
 };
 
+type VectorHitRow = Omit<SearchHit, "score"> & { distance: number };
+type FtsHitRow = Omit<SearchHit, "score"> & { bm25_rank: number };
+
 export function createBot(dependencies: BotDependencies): Bot {
-  const { settings, storage, feishu, llm, repositorySync, clock } = dependencies;
+  const { storage, feishu, clock } = dependencies;
   const { db } = storage;
-  const repositories = settings.repositories ?? [];
-  const syncIntervalMs = settings.syncIntervalMs ?? DEFAULT_SYNC_INTERVAL_MS;
-  const rateLimit = settings.rateLimit ?? DEFAULT_RATE_LIMIT;
-  const memorySettings = settings.memory ?? DEFAULT_MEMORY_SETTINGS;
-  const proposalTtlMs = memorySettings.proposalTtlDays * 24 * 60 * 60 * 1000;
-  const extractionIdleMs = memorySettings.extractionIdleMinutes * 60 * 1000;
+  let settings = dependencies.settings;
+  let llm = dependencies.llm;
+  let repositorySync = dependencies.repositorySync;
+  let reranker = dependencies.reranker;
+  const getRepositories = () => settings.repositories ?? [];
+  const getSyncIntervalMs = () => settings.syncIntervalMs ?? DEFAULT_SYNC_INTERVAL_MS;
+  const getRateLimit = () => settings.rateLimit ?? DEFAULT_RATE_LIMIT;
+  const getMemorySettings = () => settings.memory ?? DEFAULT_MEMORY_SETTINGS;
+  const getProposalTtlMs = () => getMemorySettings().proposalTtlDays * 24 * 60 * 60 * 1000;
+  const getExtractionIdleMs = () => getMemorySettings().extractionIdleMinutes * 60 * 1000;
+  const getPrompts = () => settings.prompts ?? DEFAULT_PROMPTS;
+  const getConversationSettings = () => settings.conversation ?? DEFAULT_CONVERSATION;
   let queueDepth = 0;
   let queueTail: Promise<void> = Promise.resolve();
   let tickRunning = false;
+  let lastTickAt: number | null = null;
   let botGroupsCache: { chatIds: string[]; fetchedAt: number } | null = null;
 
   const countRateLimitEvents = db.prepare<[string, number], { count: number }>(
@@ -278,23 +425,71 @@ export function createBot(dependencies: BotDependencies): Bot {
       job_id: number;
       document_id: number;
       doc_name: string;
+      file_path: string | null;
       content: string;
       notify_chat_id: string | null;
       notify_topic_id: string | null;
     }
   >(
-    `SELECT j.id AS job_id, j.document_id, d.name AS doc_name, d.content, j.notify_chat_id, j.notify_topic_id
+    `SELECT j.id AS job_id, j.document_id, d.name AS doc_name, d.file_path, d.content, j.notify_chat_id, j.notify_topic_id
      FROM index_jobs j
      JOIN documents d ON d.id = j.document_id
      WHERE j.status = 'pending'
      ORDER BY j.id ASC`,
   );
+  const selectAllRepoDocs = db.prepare<[], { id: number; file_path: string | null }>(
+    "SELECT id, file_path FROM documents WHERE kind = 'repository'",
+  );
+  const selectDocsMissingChunks = db.prepare<
+    [],
+    { id: number; name: string; file_path: string | null; content: string }
+  >(
+    `SELECT d.id, d.name, d.file_path, d.content
+     FROM documents d
+     WHERE d.status IN ('pending', 'indexed')
+       AND NOT EXISTS (SELECT 1 FROM document_chunks c WHERE c.document_id = d.id)
+     ORDER BY d.id ASC`,
+  );
+  type NavDocRow = {
+    id: number;
+    kind: string;
+    name: string;
+    uploader_open_id: string;
+    repo_name: string | null;
+    repo_branch: string | null;
+    file_path: string | null;
+    content: string;
+    status: string;
+  };
+  const selectVisiblePublicDocs = db.prepare<[], NavDocRow>(
+    `SELECT id, kind, name, uploader_open_id, repo_name, repo_branch, file_path, content, status
+     FROM documents
+     WHERE status IN ('indexed', 'pending')
+       AND kind IN ('owner', 'promoted', 'repository')
+     ORDER BY name ASC`,
+  );
+  const selectVisibleDocsWithSupplementary = db.prepare<[string], NavDocRow>(
+    `SELECT id, kind, name, uploader_open_id, repo_name, repo_branch, file_path, content, status
+     FROM documents
+     WHERE status IN ('indexed', 'pending')
+       AND (
+         kind IN ('owner', 'promoted', 'repository')
+         OR (kind = 'supplementary' AND uploader_open_id = ?)
+       )
+     ORDER BY name ASC`,
+  );
   const deleteDocumentChunks = db.prepare<[number]>(
     "DELETE FROM document_chunks WHERE document_id = ?",
   );
-  const insertDocumentChunk = db.prepare<[number, number, string, number, number, Buffer]>(
-    `INSERT INTO document_chunks (document_id, chunk_index, content, start_line, end_line, embedding)
-     VALUES (?, ?, ?, ?, ?, ?)`,
+  const insertDocumentChunk = db.prepare<
+    [number, number, string, number, number, string | null, number, Buffer]
+  >(
+    `INSERT INTO document_chunks (document_id, chunk_index, content, start_line, end_line, section_path, has_embedding, embedding)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  const insertDocumentChunkFts = db.prepare<[string, number, number]>(
+    `INSERT INTO document_chunks_fts (search_text, chunk_id, document_id)
+     VALUES (?, ?, ?)`,
   );
   const markDocumentIndexed = db.prepare<[number, number]>(
     "UPDATE documents SET status = 'indexed', updated_at = ? WHERE id = ?",
@@ -373,6 +568,10 @@ export function createBot(dependencies: BotDependencies): Bot {
   const expirePendingProposals = db.prepare<[number, number]>(
     "UPDATE memory_proposals SET status = 'expired', resolved_at = ? WHERE status = 'pending' AND expires_at <= ?",
   );
+  const selectConversationByTopic = db.prepare<
+    [string],
+    { topic_id: string; chat_id: string; last_message_at: number }
+  >("SELECT topic_id, chat_id, last_message_at FROM conversations WHERE topic_id = ?");
   const selectIdleConversations = db.prepare<
     [number],
     { topic_id: string; chat_id: string; last_message_at: number }
@@ -392,14 +591,16 @@ export function createBot(dependencies: BotDependencies): Bot {
   >(
     "SELECT id, kind, name, status, uploader_open_id FROM documents WHERE kind = 'supplementary' AND uploader_open_id = ? ORDER BY name ASC",
   );
-  const searchKbChunks = db.prepare<[Buffer], SearchHit>(
+  const searchKbVectorChunks = db.prepare<[Buffer], VectorHitRow>(
     `SELECT
+       c.id AS chunk_id,
        d.id AS document_id,
        d.kind,
        d.name,
        d.repo_name,
        d.repo_branch,
        d.file_path,
+       c.section_path,
        c.content,
        c.start_line,
        c.end_line,
@@ -407,18 +608,21 @@ export function createBot(dependencies: BotDependencies): Bot {
      FROM document_chunks c
      JOIN documents d ON d.id = c.document_id
      WHERE d.status = 'indexed'
+       AND c.has_embedding = 1
        AND d.kind IN ('owner', 'promoted', 'repository')
      ORDER BY distance ASC
-     LIMIT 5`,
+     LIMIT 20`,
   );
-  const searchKbWithSupplementaryChunks = db.prepare<[Buffer, string], SearchHit>(
+  const searchKbVectorWithSupplementaryChunks = db.prepare<[Buffer, string], VectorHitRow>(
     `SELECT
+       c.id AS chunk_id,
        d.id AS document_id,
        d.kind,
        d.name,
        d.repo_name,
        d.repo_branch,
        d.file_path,
+       c.section_path,
        c.content,
        c.start_line,
        c.end_line,
@@ -426,13 +630,106 @@ export function createBot(dependencies: BotDependencies): Bot {
      FROM document_chunks c
      JOIN documents d ON d.id = c.document_id
      WHERE d.status = 'indexed'
+       AND c.has_embedding = 1
        AND (
          d.kind IN ('owner', 'promoted', 'repository')
          OR (d.kind = 'supplementary' AND d.uploader_open_id = ?)
        )
      ORDER BY distance ASC
-     LIMIT 5`,
+     LIMIT 20`,
   );
+  const searchKbFtsChunks = db.prepare<[string], FtsHitRow>(
+    `SELECT
+       c.id AS chunk_id,
+       d.id AS document_id,
+       d.kind,
+       d.name,
+       d.repo_name,
+       d.repo_branch,
+       d.file_path,
+       c.section_path,
+       c.content,
+       c.start_line,
+       c.end_line,
+       bm25(document_chunks_fts) AS bm25_rank
+     FROM document_chunks_fts f
+     JOIN document_chunks c ON c.id = f.chunk_id
+     JOIN documents d ON d.id = c.document_id
+     WHERE document_chunks_fts MATCH ?
+       AND d.status IN ('indexed', 'pending')
+       AND d.kind IN ('owner', 'promoted', 'repository')
+     ORDER BY bm25_rank ASC
+     LIMIT 20`,
+  );
+  const searchKbFtsWithSupplementaryChunks = db.prepare<[string, string], FtsHitRow>(
+    `SELECT
+       c.id AS chunk_id,
+       d.id AS document_id,
+       d.kind,
+       d.name,
+       d.repo_name,
+       d.repo_branch,
+       d.file_path,
+       c.section_path,
+       c.content,
+       c.start_line,
+       c.end_line,
+       bm25(document_chunks_fts) AS bm25_rank
+     FROM document_chunks_fts f
+     JOIN document_chunks c ON c.id = f.chunk_id
+     JOIN documents d ON d.id = c.document_id
+     WHERE document_chunks_fts MATCH ?
+       AND d.status IN ('indexed', 'pending')
+       AND (
+         d.kind IN ('owner', 'promoted', 'repository')
+         OR (d.kind = 'supplementary' AND d.uploader_open_id = ?)
+       )
+     ORDER BY bm25_rank ASC
+     LIMIT 20`,
+  );
+
+  const EMPTY_EMBEDDING_BLOB = Buffer.alloc(0);
+
+  /** Writes structural chunks and FTS5 rows immediately (without requiring Ollama embeddings). */
+  const saveLexicalChunks = db.transaction(
+    (documentId: number, docName: string, filePath: string | null, content: string) => {
+      const chunks = chunkDocument({
+        content,
+        fileName: filePath ?? docName,
+        docLabel: docName,
+      });
+      deleteDocumentChunks.run(documentId);
+      for (let i = 0; i < chunks.length; i += 1) {
+        const chunk = chunks[i];
+        if (!chunk) {
+          continue;
+        }
+        const inserted = insertDocumentChunk.run(
+          documentId,
+          i,
+          chunk.content,
+          chunk.startLine,
+          chunk.endLine,
+          chunk.sectionPath,
+          0,
+          EMPTY_EMBEDDING_BLOB,
+        );
+        const ftsText = normalizeForFts(chunk.embeddingText);
+        if (ftsText) {
+          insertDocumentChunkFts.run(ftsText, Number(inserted.lastInsertRowid), documentId);
+        }
+      }
+    },
+  );
+
+  function backfillLexicalChunks(): void {
+    for (const doc of selectDocsMissingChunks.all()) {
+      if (doc.content.trim().length === 0) {
+        continue;
+      }
+      saveLexicalChunks(doc.id, doc.name, doc.file_path, doc.content);
+    }
+  }
 
   const upsertAndEnqueueDocument = db.transaction(
     (
@@ -460,6 +757,7 @@ export function createBot(dependencies: BotDependencies): Bot {
         nowMs,
       );
       const docId = Number(result.lastInsertRowid);
+      saveLexicalChunks(docId, name, null, content);
       insertIndexJob.run(docId, nowMs, notifyChatId, notifyTopicId);
       return docId;
     },
@@ -484,9 +782,10 @@ export function createBot(dependencies: BotDependencies): Bot {
         if (existing) {
           deleteDocumentById.run(existing.id);
         }
+        const docName = `${repoName}/${file.path}`;
         const result = insertDocument.run(
           "repository",
-          `${repoName}/${file.path}`,
+          docName,
           settings.ownerOpenId,
           repoName,
           branch,
@@ -495,7 +794,9 @@ export function createBot(dependencies: BotDependencies): Bot {
           nowMs,
           nowMs,
         );
-        insertIndexJob.run(Number(result.lastInsertRowid), nowMs, null, null);
+        const docId = Number(result.lastInsertRowid);
+        saveLexicalChunks(docId, docName, file.path, file.content);
+        insertIndexJob.run(docId, nowMs, null, null);
       }
       upsertRepoSyncState.run(repoName, nowMs, branch);
     },
@@ -505,7 +806,7 @@ export function createBot(dependencies: BotDependencies): Bot {
     (
       jobId: number,
       documentId: number,
-      chunks: Array<{ content: string; startLine: number; endLine: number }>,
+      chunks: StructuredChunk[],
       embeddings: number[][],
       nowMs: number,
     ) => {
@@ -516,24 +817,39 @@ export function createBot(dependencies: BotDependencies): Bot {
         if (!chunk || !embedding) {
           continue;
         }
-        insertDocumentChunk.run(
+        const inserted = insertDocumentChunk.run(
           documentId,
           i,
           chunk.content,
           chunk.startLine,
           chunk.endLine,
+          chunk.sectionPath,
+          1,
           serializeEmbedding(embedding),
         );
+        const ftsText = normalizeForFts(chunk.embeddingText);
+        if (ftsText) {
+          insertDocumentChunkFts.run(ftsText, Number(inserted.lastInsertRowid), documentId);
+        }
       }
       markDocumentIndexed.run(nowMs, documentId);
       markJobDone.run(nowMs, jobId);
     },
   );
 
+  function pruneIgnoredRepositoryDocs(): void {
+    for (const row of selectAllRepoDocs.all()) {
+      if (row.file_path && !isRepositoryProseDoc(row.file_path)) {
+        deleteDocumentById.run(row.id);
+      }
+    }
+  }
+
   function checkAndRecordRateLimit(openId: string): boolean {
     if (openId === settings.ownerOpenId) {
       return true;
     }
+    const rateLimit = getRateLimit();
     const nowMs = clock.now().getTime();
     const cutoff = nowMs - rateLimit.windowSeconds * 1000;
     const row = countRateLimitEvents.get(openId, cutoff);
@@ -601,9 +917,10 @@ export function createBot(dependencies: BotDependencies): Bot {
   }
 
   function formatHistoryMessages(topicId: string, afterMessageId = 0): ChatMessage[] {
+    const { maxHistoryMessages } = getConversationSettings();
     const rows = selectConversationMessagesAfter
       .all(topicId, afterMessageId)
-      .slice(-MAX_HISTORY_MESSAGES);
+      .slice(-maxHistoryMessages);
     return rows.map((row) => {
       if (row.role === "assistant") {
         return { role: "assistant", content: row.content };
@@ -613,19 +930,20 @@ export function createBot(dependencies: BotDependencies): Bot {
     });
   }
 
-  /** Rolling compaction: when unsummarized turns exceed MAX_HISTORY_MESSAGES, summarize older ones. */
+  /** Rolling compaction: when unsummarized turns exceed maxHistoryMessages, summarize older ones. */
   async function compactConversationIfNeeded(
     topicId: string,
   ): Promise<{ summary: string | null; summaryUntilId: number }> {
+    const { maxHistoryMessages, recentMessagesToKeep } = getConversationSettings();
     const state = selectConversationSummary.get(topicId);
     const existingSummary = state?.summary ?? null;
     const summaryUntilId = state?.summary_until_message_id ?? 0;
     const unsummarized = selectConversationMessagesAfter.all(topicId, summaryUntilId);
-    if (unsummarized.length <= MAX_HISTORY_MESSAGES) {
+    if (unsummarized.length <= maxHistoryMessages) {
       return { summary: existingSummary, summaryUntilId };
     }
 
-    const toCompact = unsummarized.slice(0, unsummarized.length - RECENT_MESSAGES_TO_KEEP);
+    const toCompact = unsummarized.slice(0, unsummarized.length - recentMessagesToKeep);
     const lastCompacted = toCompact.at(-1);
     if (!lastCompacted) {
       return { summary: existingSummary, summaryUntilId };
@@ -649,7 +967,7 @@ export function createBot(dependencies: BotDependencies): Bot {
       const response = await llm.chat({
         model: settings.chatModel,
         messages: [
-          { role: "system", content: SUMMARY_SYSTEM_PROMPT },
+          { role: "system", content: getPrompts().summary },
           { role: "user", content: promptSections.join("\n\n") },
         ],
         tools: [],
@@ -704,28 +1022,44 @@ export function createBot(dependencies: BotDependencies): Bot {
   const repoFailedAt = new Map<string, number>();
 
   /** Syncs each due repository independently; returns the failures instead of stopping at the first. */
-  async function syncRepositories(): Promise<Error[]> {
-    const failures: Error[] = [];
+  async function syncRepositories(force = false): Promise<{
+    synced: string[];
+    errors: Error[];
+    failures: Array<{ repo: string; error: string }>;
+  }> {
+    pruneIgnoredRepositoryDocs();
+    const synced: string[] = [];
+    const errors: Error[] = [];
+    const failures: Array<{ repo: string; error: string }> = [];
     const nowMs = clock.now().getTime();
-    for (const repo of repositories) {
-      const state = selectRepoSyncState.get(repo);
-      if (state && nowMs - state.last_synced_at < syncIntervalMs) {
-        continue;
-      }
-      const failedAt = repoFailedAt.get(repo);
-      if (failedAt !== undefined && nowMs - failedAt < syncIntervalMs) {
-        continue;
+    const syncIntervalMs = getSyncIntervalMs();
+    for (const repo of getRepositories()) {
+      if (!force) {
+        const state = selectRepoSyncState.get(repo);
+        if (state && nowMs - state.last_synced_at < syncIntervalMs) {
+          continue;
+        }
+        const failedAt = repoFailedAt.get(repo);
+        if (failedAt !== undefined && nowMs - failedAt < syncIntervalMs) {
+          continue;
+        }
       }
       try {
         const result = await repositorySync.sync(repo);
         applyRepositorySync(repo, result.branch, result.changedFiles, result.deletedFiles, nowMs);
         repoFailedAt.delete(repo);
+        synced.push(repo);
       } catch (error) {
         repoFailedAt.set(repo, nowMs);
-        failures.push(new Error(`Repository sync for ${repo} failed`, { cause: error }));
+        const wrapped = new Error(`Repository sync for ${repo} failed`, { cause: error });
+        errors.push(wrapped);
+        failures.push({
+          repo,
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
     }
-    return failures;
+    return { synced, errors, failures };
   }
 
   /** Embeds through the global LLM queue in small batches so indexing never competes with chat for the GPU. */
@@ -761,6 +1095,8 @@ export function createBot(dependencies: BotDependencies): Bot {
   }
 
   async function processIndexJobs(): Promise<void> {
+    // Always ensure lexical FTS5 chunks exist even when Ollama embeddings are offline.
+    backfillLexicalChunks();
     const jobs = selectPendingJobs.all();
     if (jobs.length === 0) {
       return;
@@ -770,7 +1106,11 @@ export function createBot(dependencies: BotDependencies): Bot {
       return;
     }
     for (const job of jobs) {
-      const chunks = chunkText(job.content);
+      const chunks = chunkDocument({
+        content: job.content,
+        fileName: job.file_path ?? job.doc_name,
+        docLabel: job.doc_name,
+      });
       if (chunks.length === 0) {
         const nowMs = clock.now().getTime();
         markDocumentIndexed.run(nowMs, job.document_id);
@@ -784,7 +1124,7 @@ export function createBot(dependencies: BotDependencies): Bot {
       }
       let embeddings: number[][];
       try {
-        embeddings = await embedInBatches(chunks.map((c) => c.content));
+        embeddings = await embedInBatches(chunks.map((c) => c.embeddingText));
       } catch {
         if (await checkEmbedHealth()) {
           // The model is up, so this document is the problem: fail it instead of blocking the queue.
@@ -815,7 +1155,13 @@ export function createBot(dependencies: BotDependencies): Bot {
     askerOpenId: string,
     conversationSummary: string | null = null,
   ): string {
-    const sections = [SYSTEM_PROMPT];
+    const sections = [getPrompts().system];
+    const repos = getRepositories();
+    if (repos.length > 0) {
+      sections.push(
+        `Configured Repositories (for grep_code / read_repo_file): ${repos.join(", ")}`,
+      );
+    }
     const ownerMemories = selectMemoriesByUser.all(settings.ownerOpenId);
     if (ownerMemories.length > 0) {
       sections.push(`Owner's Memories:\n${ownerMemories.map((m) => `- ${m.content}`).join("\n")}`);
@@ -877,7 +1223,7 @@ export function createBot(dependencies: BotDependencies): Bot {
       return;
     }
     const nowMs = clock.now().getTime();
-    const expiresAt = nowMs + proposalTtlMs;
+    const expiresAt = nowMs + getProposalTtlMs();
     const created: ProposalRow[] = [];
     for (const item of items) {
       const res = insertMemoryProposal.run(
@@ -1135,6 +1481,20 @@ export function createBot(dependencies: BotDependencies): Bot {
     }
   }
 
+  async function syncCardForProposal(cardId: string): Promise<void> {
+    const cardProposals = selectProposalsByCardId.all(cardId);
+    const remaining = buildProposalCardItems(cardProposals);
+    await feishu.updateCard(cardId, {
+      openId: settings.ownerOpenId,
+      title: remaining.length > 0 ? "Memory Proposals (in progress)" : "Memory Proposals Reviewed",
+      body:
+        remaining.length > 0
+          ? `${remaining.length} proposal(s) remaining.`
+          : "All proposals in this card have been reviewed.",
+      items: remaining,
+    });
+  }
+
   async function handleCardAction(event: InboundCardAction): Promise<void> {
     if (event.actorOpenId !== settings.ownerOpenId) {
       return;
@@ -1204,18 +1564,7 @@ export function createBot(dependencies: BotDependencies): Bot {
       }
 
       if (proposal.card_id) {
-        const cardProposals = selectProposalsByCardId.all(proposal.card_id);
-        const remaining = buildProposalCardItems(cardProposals);
-        await feishu.updateCard(proposal.card_id, {
-          openId: settings.ownerOpenId,
-          title:
-            remaining.length > 0 ? "Memory Proposals (in progress)" : "Memory Proposals Reviewed",
-          body:
-            remaining.length > 0
-              ? `${remaining.length} proposal(s) remaining.`
-              : "All proposals in this card have been reviewed.",
-          items: remaining,
-        });
+        await syncCardForProposal(proposal.card_id);
       }
     }
   }
@@ -1295,7 +1644,24 @@ export function createBot(dependencies: BotDependencies): Bot {
           { role: "system", content: buildSystemPrompt(message.sender.openId, summary) },
           ...formatHistoryMessages(topicId, summaryUntilId),
         ];
-        const tools: ToolDefinition[] = [SEARCH_KB_TOOL, PROPOSE_MEMORY_TOOL, ESCALATE_TOOL];
+        const tools: ToolDefinition[] = [
+          SEARCH_KB_TOOL,
+          LIST_DOCUMENTS_TOOL,
+          READ_DOCUMENT_TOOL,
+          PROPOSE_MEMORY_TOOL,
+          ESCALATE_TOOL,
+        ];
+        if (getRepositories().length > 0) {
+          if (repositorySync.listFiles) {
+            tools.push(LIST_REPO_FILES_TOOL);
+          }
+          if (repositorySync.grep) {
+            tools.push(GREP_CODE_TOOL);
+          }
+          if (repositorySync.readFile) {
+            tools.push(READ_REPO_FILE_TOOL);
+          }
+        }
         const citedSources = new Set<string>();
         let escalated = false;
 
@@ -1322,35 +1688,323 @@ export function createBot(dependencies: BotDependencies): Bot {
             for (const call of response.toolCalls) {
               if (call.name === "search_knowledge_base") {
                 const query = typeof call.arguments.query === "string" ? call.arguments.query : "";
-                let queryEmbedding: number[] | undefined;
+                const includeSupplementary =
+                  message.chatType === "private" && message.sender.openId !== settings.ownerOpenId;
+
+                let vectorHits: VectorHitRow[] = [];
                 let embedUnavailable = false;
                 try {
-                  [queryEmbedding] = await llm.embed([query]);
+                  const [queryEmbedding] = await llm.embed([query]);
+                  if (queryEmbedding) {
+                    const serialized = serializeEmbedding(queryEmbedding);
+                    vectorHits = includeSupplementary
+                      ? searchKbVectorWithSupplementaryChunks.all(serialized, message.sender.openId)
+                      : searchKbVectorChunks.all(serialized);
+                  }
                 } catch {
                   embedUnavailable = true;
                 }
-                const hits = queryEmbedding
-                  ? message.chatType === "private" && message.sender.openId !== settings.ownerOpenId
-                    ? searchKbWithSupplementaryChunks.all(
-                        serializeEmbedding(queryEmbedding),
-                        message.sender.openId,
-                      )
-                    : searchKbChunks.all(serializeEmbedding(queryEmbedding))
-                  : [];
+
+                let ftsHits: FtsHitRow[] = [];
+                const ftsQuery = buildFtsQuery(query);
+                if (ftsQuery) {
+                  try {
+                    ftsHits = includeSupplementary
+                      ? searchKbFtsWithSupplementaryChunks.all(ftsQuery, message.sender.openId)
+                      : searchKbFtsChunks.all(ftsQuery);
+                  } catch {
+                    // Never fail search if FTS query parsing hits an unexpected edge case.
+                  }
+                }
+
+                const candidates = rankCandidatesRrf(vectorHits, ftsHits);
+                const reranked = await applyReranker(query, candidates, reranker);
+                const hits = diversifyAndMergeHits(reranked);
                 const formattedHits = hits.map((hit) => {
                   const source = formatCitation(hit);
                   citedSources.add(source);
-                  return `[Source: ${source}]\n${hit.content}`;
+                  const sectionHeader = hit.section_path ? ` | Section: ${hit.section_path}` : "";
+                  return `[Source: ${source}${sectionHeader}]\n${hit.content}`;
                 });
                 messages.push({
                   role: "tool",
                   toolCallId: call.id,
                   name: call.name,
-                  content: embedUnavailable
-                    ? "Knowledge Base search is currently unavailable because the embedding service is offline."
-                    : formattedHits.length > 0
+                  content:
+                    formattedHits.length > 0
                       ? formattedHits.join("\n\n")
-                      : "No relevant documents found in the Knowledge Base.",
+                      : embedUnavailable
+                        ? "Knowledge Base search is currently unavailable because the embedding service is offline."
+                        : "No relevant documents found in the Knowledge Base.",
+                });
+              } else if (call.name === "list_documents") {
+                const includeSupplementary =
+                  message.chatType === "private" && message.sender.openId !== settings.ownerOpenId;
+                const kindFilter =
+                  typeof call.arguments.kind === "string"
+                    ? call.arguments.kind.trim().toLowerCase()
+                    : "";
+                const queryFilter =
+                  typeof call.arguments.query === "string"
+                    ? call.arguments.query.trim().toLowerCase()
+                    : "";
+                const visible = includeSupplementary
+                  ? selectVisibleDocsWithSupplementary.all(message.sender.openId)
+                  : selectVisiblePublicDocs.all();
+                const filtered = visible.filter((doc) => {
+                  if (kindFilter && doc.kind !== kindFilter) {
+                    return false;
+                  }
+                  if (queryFilter && !doc.name.toLowerCase().includes(queryFilter)) {
+                    return false;
+                  }
+                  return true;
+                });
+                const linesOut = filtered.slice(0, 60).map((doc) => {
+                  const totalLines = doc.content.replace(/\r\n/g, "\n").split("\n").length;
+                  const headings = extractMarkdownHeadings(doc.content)
+                    .filter((h) => h.level <= 3)
+                    .slice(0, 8)
+                    .map((h) => `${h.title} (L${h.startLine}-L${h.endLine})`);
+                  const toc = headings.length > 0 ? ` — Sections: ${headings.join(" | ")}` : "";
+                  return `- #${doc.id} [${doc.kind}] ${doc.name} (${totalLines} lines)${toc}`;
+                });
+                const suffix =
+                  filtered.length > 60 ? `\n...(showing 60 of ${filtered.length} documents)` : "";
+                messages.push({
+                  role: "tool",
+                  toolCallId: call.id,
+                  name: call.name,
+                  content:
+                    linesOut.length > 0
+                      ? `${linesOut.join("\n")}${suffix}`
+                      : "No matching documents found in the Knowledge Base.",
+                });
+              } else if (call.name === "read_document") {
+                const includeSupplementary =
+                  message.chatType === "private" && message.sender.openId !== settings.ownerOpenId;
+                const visible = includeSupplementary
+                  ? selectVisibleDocsWithSupplementary.all(message.sender.openId)
+                  : selectVisiblePublicDocs.all();
+
+                const docIdArg =
+                  typeof call.arguments.documentId === "number" ? call.arguments.documentId : null;
+                const nameArg =
+                  typeof call.arguments.name === "string" ? call.arguments.name.trim() : "";
+                const sectionArg =
+                  typeof call.arguments.section === "string" ? call.arguments.section.trim() : "";
+                const startLineArg =
+                  typeof call.arguments.startLine === "number"
+                    ? call.arguments.startLine
+                    : undefined;
+                const endLineArg =
+                  typeof call.arguments.endLine === "number" ? call.arguments.endLine : undefined;
+
+                let targetDoc: NavDocRow | undefined;
+                if (docIdArg !== null) {
+                  targetDoc = visible.find((d) => d.id === docIdArg);
+                } else if (nameArg) {
+                  const lower = nameArg.toLowerCase();
+                  targetDoc =
+                    visible.find((d) => d.name.toLowerCase() === lower) ??
+                    visible.find((d) => d.file_path?.toLowerCase() === lower) ??
+                    visible.find((d) => d.name.toLowerCase().endsWith(`/${lower}`)) ??
+                    visible.find((d) => d.name.toLowerCase().includes(lower));
+                }
+
+                let toolOutput: string;
+                if (!targetDoc) {
+                  toolOutput =
+                    "Document not found or not accessible. Call list_documents to see available document IDs and names.";
+                } else {
+                  const docLines = targetDoc.content.replace(/\r\n/g, "\n").split("\n");
+                  const totalLines = docLines.length;
+                  let startLine = Math.max(1, Math.min(Math.floor(startLineArg ?? 1), totalLines));
+                  let endLine =
+                    endLineArg !== undefined
+                      ? Math.floor(endLineArg)
+                      : Math.min(totalLines, startLine + 149);
+                  let sectionLabel = "";
+
+                  if (sectionArg) {
+                    const heading = findMarkdownSectionRange(targetDoc.content, sectionArg);
+                    if (heading) {
+                      startLine = heading.startLine;
+                      endLine = Math.min(heading.endLine, startLine + 149);
+                      sectionLabel = ` | Section: ${heading.breadcrumb}`;
+                    }
+                  }
+                  endLine = Math.max(startLine, Math.min(endLine, startLine + 149, totalLines));
+
+                  const numbered = docLines
+                    .slice(startLine - 1, endLine)
+                    .map((line, idx) => `${startLine + idx} | ${line}`)
+                    .join("\n");
+                  const source =
+                    targetDoc.kind === "repository" && targetDoc.repo_name && targetDoc.file_path
+                      ? `https://github.com/${targetDoc.repo_name}/blob/${targetDoc.repo_branch ?? "main"}/${targetDoc.file_path}#L${startLine}-L${endLine}`
+                      : targetDoc.name;
+                  citedSources.add(source);
+                  toolOutput = `[Source: ${source}${sectionLabel} (lines ${startLine}-${endLine} of ${totalLines})]\n${numbered}`;
+                }
+                messages.push({
+                  role: "tool",
+                  toolCallId: call.id,
+                  name: call.name,
+                  content: toolOutput,
+                });
+              } else if (call.name === "list_repo_files") {
+                const repos = getRepositories();
+                const requestedRepo =
+                  typeof call.arguments.repo === "string" ? call.arguments.repo.trim() : "";
+                const pathPrefix =
+                  typeof call.arguments.pathPrefix === "string"
+                    ? call.arguments.pathPrefix.trim()
+                    : undefined;
+                const targets = requestedRepo
+                  ? repos.includes(requestedRepo)
+                    ? [requestedRepo]
+                    : []
+                  : repos;
+                let toolOutput: string;
+                if (!repositorySync.listFiles) {
+                  toolOutput = "Repository file listing is not supported.";
+                } else if (targets.length === 0) {
+                  toolOutput = requestedRepo
+                    ? `Unknown repository "${requestedRepo}". Configured: ${repos.join(", ")}`
+                    : "No repositories are configured.";
+                } else {
+                  const sections: string[] = [];
+                  for (const repo of targets) {
+                    try {
+                      const res = await repositorySync.listFiles(repo, pathPrefix);
+                      const note = res.truncated
+                        ? "\n...(truncated; specify pathPrefix to narrow)"
+                        : "";
+                      sections.push(
+                        res.files.length > 0
+                          ? `[${repo} (${res.branch})]\n${res.files.join("\n")}${note}`
+                          : `[${repo} (${res.branch})]\n(no matching files)`,
+                      );
+                    } catch (error) {
+                      sections.push(
+                        `[${repo}] Error: ${error instanceof Error ? error.message : String(error)}`,
+                      );
+                    }
+                  }
+                  toolOutput = sections.join("\n\n");
+                }
+                messages.push({
+                  role: "tool",
+                  toolCallId: call.id,
+                  name: call.name,
+                  content: toolOutput,
+                });
+              } else if (call.name === "grep_code") {
+                const repos = getRepositories();
+                const query =
+                  typeof call.arguments.query === "string" ? call.arguments.query.trim() : "";
+                const requestedRepo =
+                  typeof call.arguments.repo === "string" ? call.arguments.repo.trim() : "";
+                const pathPrefix =
+                  typeof call.arguments.pathPrefix === "string"
+                    ? call.arguments.pathPrefix.trim()
+                    : undefined;
+                const isRegex = call.arguments.isRegex === true;
+                const targets = requestedRepo
+                  ? repos.includes(requestedRepo)
+                    ? [requestedRepo]
+                    : []
+                  : repos;
+                let toolOutput: string;
+                if (!repositorySync.grep) {
+                  toolOutput = "Code grep is not supported.";
+                } else if (!query) {
+                  toolOutput = "Query must not be empty.";
+                } else if (targets.length === 0) {
+                  toolOutput = requestedRepo
+                    ? `Unknown repository "${requestedRepo}". Configured: ${repos.join(", ")}`
+                    : "No repositories are configured.";
+                } else {
+                  const linesOut: string[] = [];
+                  let anyTruncated = false;
+                  for (const repo of targets) {
+                    try {
+                      const res = await repositorySync.grep(repo, query, {
+                        ...(pathPrefix ? { pathPrefix } : {}),
+                        isRegex,
+                      });
+                      if (res.truncated) {
+                        anyTruncated = true;
+                      }
+                      for (const m of res.matches) {
+                        const url = `https://github.com/${m.repository}/blob/${m.branch}/${m.path}#L${m.line}`;
+                        linesOut.push(`${m.repository}/${m.path}:${m.line}: ${m.text} (${url})`);
+                      }
+                      for (const m of res.matches.slice(0, 5)) {
+                        citedSources.add(
+                          `https://github.com/${m.repository}/blob/${m.branch}/${m.path}#L${m.line}`,
+                        );
+                      }
+                    } catch (error) {
+                      linesOut.push(
+                        `[${repo}] Error: ${error instanceof Error ? error.message : String(error)}`,
+                      );
+                    }
+                  }
+                  if (linesOut.length === 0) {
+                    toolOutput = `No matches found for "${query}".`;
+                  } else {
+                    const suffix = anyTruncated
+                      ? "\n...(results truncated; narrow with pathPrefix or a more specific query)"
+                      : "";
+                    toolOutput = `${linesOut.join("\n")}${suffix}`;
+                  }
+                }
+                messages.push({
+                  role: "tool",
+                  toolCallId: call.id,
+                  name: call.name,
+                  content: toolOutput,
+                });
+              } else if (call.name === "read_repo_file") {
+                const repos = getRepositories();
+                const requestedRepo =
+                  typeof call.arguments.repo === "string" ? call.arguments.repo.trim() : "";
+                const filePath =
+                  typeof call.arguments.path === "string" ? call.arguments.path.trim() : "";
+                const startLine =
+                  typeof call.arguments.startLine === "number"
+                    ? call.arguments.startLine
+                    : undefined;
+                const endLine =
+                  typeof call.arguments.endLine === "number" ? call.arguments.endLine : undefined;
+                const targetRepo = requestedRepo || (repos.length === 1 ? (repos[0] ?? "") : "");
+                let toolOutput: string;
+                if (!repositorySync.readFile) {
+                  toolOutput = "Reading repository files is not supported.";
+                } else if (!filePath) {
+                  toolOutput = "File path is required.";
+                } else if (!targetRepo || !repos.includes(targetRepo)) {
+                  toolOutput = `Invalid or missing repository "${requestedRepo}". Configured: ${repos.join(", ")}`;
+                } else {
+                  try {
+                    const res = await repositorySync.readFile(targetRepo, filePath, {
+                      ...(startLine !== undefined ? { startLine } : {}),
+                      ...(endLine !== undefined ? { endLine } : {}),
+                    });
+                    const source = `https://github.com/${res.repository}/blob/${res.branch}/${res.path}#L${res.startLine}-L${res.endLine}`;
+                    citedSources.add(source);
+                    toolOutput = `[Source: ${source} (lines ${res.startLine}-${res.endLine} of ${res.totalLines})]\n${res.content}`;
+                  } catch (error) {
+                    toolOutput = `Error reading file: ${error instanceof Error ? error.message : String(error)}`;
+                  }
+                }
+                messages.push({
+                  role: "tool",
+                  toolCallId: call.id,
+                  name: call.name,
+                  content: toolOutput,
                 });
               } else if (call.name === "propose_memory") {
                 const fact =
@@ -1465,9 +2119,122 @@ export function createBot(dependencies: BotDependencies): Bot {
     );
   }
 
+  async function extractTopic(
+    topic: { topic_id: string; last_message_at: number },
+    cardTitle: string,
+  ): Promise<{ failed: boolean; proposalsCreated: number }> {
+    const rows = selectConversationMessages.all(topic.topic_id);
+    const speakers = new Set<string>();
+    for (const row of rows) {
+      if (row.role === "user" && row.sender_open_id) {
+        speakers.add(row.sender_open_id);
+      }
+    }
+    if (speakers.size === 0) {
+      markConversationExtracted.run(topic.last_message_at, topic.topic_id);
+      return { failed: false, proposalsCreated: 0 };
+    }
+
+    const existingBySpeaker = new Map<string, MemoryRow[]>();
+    const existingSections: string[] = [];
+    for (const openId of speakers) {
+      const mems = selectMemoriesByUser.all(openId);
+      existingBySpeaker.set(openId, mems);
+      if (mems.length > 0) {
+        existingSections.push(
+          `Speaker ${openId}:\n${mems.map((m) => `  - #${m.id}: ${m.content}`).join("\n")}`,
+        );
+      } else {
+        existingSections.push(`Speaker ${openId}: (none)`);
+      }
+    }
+
+    const transcript = rows
+      .slice(-MAX_EXTRACTION_MESSAGES)
+      .map((row) =>
+        row.role === "assistant"
+          ? `Assistant: ${row.content}`
+          : `${row.sender_name ?? row.sender_open_id ?? "User"} (${row.sender_open_id ?? "unknown"}): ${row.content}`,
+      )
+      .join("\n");
+
+    let extractionText: string | null = null;
+    let failed = false;
+    await enqueueLlmWork(async () => {
+      try {
+        const response = await llm.chat({
+          model: settings.chatModel,
+          messages: [
+            { role: "system", content: getPrompts().extraction },
+            {
+              role: "user",
+              content: [
+                "Existing Memories per speaker:",
+                ...existingSections,
+                "",
+                "Conversation transcript:",
+                transcript,
+              ].join("\n"),
+            },
+          ],
+          tools: [],
+        });
+        extractionText = response.text;
+      } catch {
+        failed = true;
+      }
+    });
+
+    if (failed) {
+      return { failed: true, proposalsCreated: 0 };
+    }
+
+    const parsed = parseExtractionOutput(extractionText);
+    const validProposals: Array<{
+      userOpenId: string;
+      content: string;
+      source: "idle_extraction";
+      targetMemoryId: number | null;
+    }> = [];
+
+    for (const item of parsed) {
+      if (!speakers.has(item.speakerOpenId)) {
+        continue;
+      }
+      const fact = item.fact.trim();
+      if (!fact) {
+        continue;
+      }
+      let targetMemoryId: number | null = null;
+      if (item.op === "update" && typeof item.memoryId === "number") {
+        const speakerMemories = existingBySpeaker.get(item.speakerOpenId) ?? [];
+        if (speakerMemories.some((m) => m.id === item.memoryId)) {
+          targetMemoryId = item.memoryId;
+        }
+      }
+      validProposals.push({
+        userOpenId: item.speakerOpenId,
+        content: fact,
+        source: "idle_extraction",
+        targetMemoryId,
+      });
+    }
+
+    if (validProposals.length > 0) {
+      await submitMemoryProposals(
+        validProposals,
+        cardTitle,
+        `Extracted ${validProposals.length} candidate Memory proposal(s) from topic ${topic.topic_id}.`,
+      );
+    }
+
+    markConversationExtracted.run(topic.last_message_at, topic.topic_id);
+    return { failed: false, proposalsCreated: validProposals.length };
+  }
+
   async function runIdleExtractions(): Promise<void> {
     const nowMs = clock.now().getTime();
-    const cutoff = nowMs - extractionIdleMs;
+    const cutoff = nowMs - getExtractionIdleMs();
     const idleTopics = selectIdleConversations.all(cutoff);
     if (idleTopics.length === 0) {
       return;
@@ -1477,112 +2244,10 @@ export function createBot(dependencies: BotDependencies): Bot {
     }
 
     for (const topic of idleTopics) {
-      const rows = selectConversationMessages.all(topic.topic_id);
-      const speakers = new Set<string>();
-      for (const row of rows) {
-        if (row.role === "user" && row.sender_open_id) {
-          speakers.add(row.sender_open_id);
-        }
-      }
-      if (speakers.size === 0) {
-        markConversationExtracted.run(topic.last_message_at, topic.topic_id);
-        continue;
-      }
-
-      const existingBySpeaker = new Map<string, MemoryRow[]>();
-      const existingSections: string[] = [];
-      for (const openId of speakers) {
-        const mems = selectMemoriesByUser.all(openId);
-        existingBySpeaker.set(openId, mems);
-        if (mems.length > 0) {
-          existingSections.push(
-            `Speaker ${openId}:\n${mems.map((m) => `  - #${m.id}: ${m.content}`).join("\n")}`,
-          );
-        } else {
-          existingSections.push(`Speaker ${openId}: (none)`);
-        }
-      }
-
-      const transcript = rows
-        .slice(-MAX_EXTRACTION_MESSAGES)
-        .map((row) =>
-          row.role === "assistant"
-            ? `Assistant: ${row.content}`
-            : `${row.sender_name ?? row.sender_open_id ?? "User"} (${row.sender_open_id ?? "unknown"}): ${row.content}`,
-        )
-        .join("\n");
-
-      let extractionText: string | null = null;
-      let failed = false;
-      await enqueueLlmWork(async () => {
-        try {
-          const response = await llm.chat({
-            model: settings.chatModel,
-            messages: [
-              { role: "system", content: EXTRACTION_SYSTEM_PROMPT },
-              {
-                role: "user",
-                content: [
-                  "Existing Memories per speaker:",
-                  ...existingSections,
-                  "",
-                  "Conversation transcript:",
-                  transcript,
-                ].join("\n"),
-              },
-            ],
-            tools: [],
-          });
-          extractionText = response.text;
-        } catch {
-          failed = true;
-        }
-      });
-
-      if (failed) {
+      const outcome = await extractTopic(topic, "Idle Extraction Memory Proposals");
+      if (outcome.failed) {
         return;
       }
-
-      const parsed = parseExtractionOutput(extractionText);
-      const validProposals: Array<{
-        userOpenId: string;
-        content: string;
-        source: "idle_extraction";
-        targetMemoryId: number | null;
-      }> = [];
-
-      for (const item of parsed) {
-        if (!speakers.has(item.speakerOpenId)) {
-          continue;
-        }
-        const fact = item.fact.trim();
-        if (!fact) {
-          continue;
-        }
-        let targetMemoryId: number | null = null;
-        if (item.op === "update" && typeof item.memoryId === "number") {
-          const speakerMemories = existingBySpeaker.get(item.speakerOpenId) ?? [];
-          if (speakerMemories.some((m) => m.id === item.memoryId)) {
-            targetMemoryId = item.memoryId;
-          }
-        }
-        validProposals.push({
-          userOpenId: item.speakerOpenId,
-          content: fact,
-          source: "idle_extraction",
-          targetMemoryId,
-        });
-      }
-
-      if (validProposals.length > 0) {
-        await submitMemoryProposals(
-          validProposals,
-          "Idle Extraction Memory Proposals",
-          `Extracted ${validProposals.length} candidate Memory proposal(s) from topic ${topic.topic_id}.`,
-        );
-      }
-
-      markConversationExtracted.run(topic.last_message_at, topic.topic_id);
     }
   }
 
@@ -1617,11 +2282,13 @@ export function createBot(dependencies: BotDependencies): Bot {
         const nowMs = clock.now().getTime();
         expirePendingProposals.run(nowMs, nowMs);
         await attempt(async () => {
-          failures.push(...(await syncRepositories()));
+          const result = await syncRepositories(false);
+          failures.push(...result.errors);
         });
         await attempt(processIndexJobs);
         await attempt(runIdleExtractions);
       } finally {
+        lastTickAt = clock.now().getTime();
         tickRunning = false;
       }
       if (failures.length === 1) {
@@ -1630,6 +2297,58 @@ export function createBot(dependencies: BotDependencies): Bot {
       if (failures.length > 1) {
         throw new AggregateError(failures, "Background tick had failures");
       }
+    },
+    reload(next) {
+      settings = next.settings;
+      if (next.llm) {
+        llm = next.llm;
+      }
+      if (next.repositorySync) {
+        repositorySync = next.repositorySync;
+      }
+      if ("reranker" in next) {
+        reranker = next.reranker;
+      }
+      repoFailedAt.clear();
+    },
+    async syncProposalCard(proposalId) {
+      const proposal = selectProposalById.get(proposalId);
+      if (!proposal?.card_id) {
+        return false;
+      }
+      await syncCardForProposal(proposal.card_id);
+      return true;
+    },
+    async syncRepositoriesNow() {
+      repoFailedAt.clear();
+      const result = await syncRepositories(true);
+      await processIndexJobs();
+      return { synced: result.synced, failures: result.failures };
+    },
+    async processIndexJobsNow() {
+      await processIndexJobs();
+    },
+    async extractConversation(topicId) {
+      const topic = selectConversationByTopic.get(topicId);
+      if (!topic) {
+        throw new Error(`Conversation not found: ${topicId}`);
+      }
+      if (!(await llm.healthCheck())) {
+        throw new Error("Chat model is currently offline");
+      }
+      const outcome = await extractTopic(topic, "Memory Extraction Proposals");
+      if (outcome.failed) {
+        throw new Error("Memory extraction failed");
+      }
+      return { proposalsCreated: outcome.proposalsCreated };
+    },
+    getStatus() {
+      return {
+        chatModel: settings.chatModel,
+        queueDepth,
+        tickRunning,
+        lastTickAt,
+      };
     },
   };
 }
@@ -1674,6 +2393,160 @@ function parseExtractionOutput(text: string | null): ExtractedProposal[] {
   } catch {
     return [];
   }
+}
+
+const RRF_K = 60;
+const VECTOR_RRF_WEIGHT = 1.0;
+const FTS_RRF_WEIGHT = 0.35;
+const RERANK_CANDIDATE_POOL = 20;
+const RERANK_TOP_N = 12;
+const MAX_HITS_PER_DOCUMENT = 3;
+const MAX_RETURNED_HITS = 6;
+const MAX_MERGED_CHUNK_CHARS = 2600;
+
+function rankCandidatesRrf(vectorHits: VectorHitRow[], ftsHits: FtsHitRow[]): SearchHit[] {
+  const byChunkId = new Map<number, SearchHit>();
+
+  for (let i = 0; i < vectorHits.length; i += 1) {
+    const row = vectorHits[i];
+    if (!row) continue;
+    const score = VECTOR_RRF_WEIGHT / (RRF_K + i + 1);
+    byChunkId.set(row.chunk_id, {
+      chunk_id: row.chunk_id,
+      document_id: row.document_id,
+      kind: row.kind,
+      name: row.name,
+      repo_name: row.repo_name,
+      repo_branch: row.repo_branch,
+      file_path: row.file_path,
+      section_path: row.section_path,
+      content: row.content,
+      start_line: row.start_line,
+      end_line: row.end_line,
+      score,
+    });
+  }
+
+  for (let i = 0; i < ftsHits.length; i += 1) {
+    const row = ftsHits[i];
+    if (!row) continue;
+    const addScore = FTS_RRF_WEIGHT / (RRF_K + i + 1);
+    const existing = byChunkId.get(row.chunk_id);
+    if (existing) {
+      existing.score += addScore;
+    } else {
+      byChunkId.set(row.chunk_id, {
+        chunk_id: row.chunk_id,
+        document_id: row.document_id,
+        kind: row.kind,
+        name: row.name,
+        repo_name: row.repo_name,
+        repo_branch: row.repo_branch,
+        file_path: row.file_path,
+        section_path: row.section_path,
+        content: row.content,
+        start_line: row.start_line,
+        end_line: row.end_line,
+        score: addScore,
+      });
+    }
+  }
+
+  return [...byChunkId.values()].sort((a, b) => b.score - a.score).slice(0, RERANK_CANDIDATE_POOL);
+}
+
+async function applyReranker(
+  query: string,
+  candidates: SearchHit[],
+  reranker: RerankerPort | undefined,
+): Promise<SearchHit[]> {
+  if (!reranker || candidates.length <= 1) {
+    return candidates;
+  }
+  try {
+    const docs = candidates.map((c) => formatEmbeddingText(c.name, c.section_path, c.content));
+    const results = await reranker.rerank(query, docs, Math.min(RERANK_TOP_N, candidates.length));
+    if (results.length === 0) {
+      return candidates;
+    }
+    const topScore = results[0]?.score ?? 0;
+    const reordered: SearchHit[] = [];
+    for (const item of results) {
+      const hit = candidates[item.index];
+      if (!hit) continue;
+      // When the top hit is confident, drop near-zero cross-encoder noise from the tail.
+      if (topScore >= 0.15 && item.score < 0.01 && reordered.length >= 2) {
+        continue;
+      }
+      reordered.push({ ...hit, score: item.score });
+    }
+    return reordered.length > 0 ? reordered : candidates;
+  } catch {
+    // Graceful degradation: fall back to Stage-1 RRF ranking when reranker is offline.
+    return candidates;
+  }
+}
+
+function diversifyAndMergeHits(ranked: SearchHit[]): SearchHit[] {
+  // Enforce per-document diversity cap before merging adjacent chunks.
+  const perDocCount = new Map<number, number>();
+  const selected: SearchHit[] = [];
+  for (const hit of ranked) {
+    const count = perDocCount.get(hit.document_id) ?? 0;
+    if (count >= MAX_HITS_PER_DOCUMENT) {
+      continue;
+    }
+    perDocCount.set(hit.document_id, count + 1);
+    selected.push(hit);
+    if (selected.length >= MAX_RETURNED_HITS + 2) {
+      break;
+    }
+  }
+
+  // Merge adjacent or overlapping line spans from the same document into coherent passages.
+  const byDoc = new Map<number, SearchHit[]>();
+  for (const hit of selected) {
+    const list = byDoc.get(hit.document_id) ?? [];
+    list.push(hit);
+    byDoc.set(hit.document_id, list);
+  }
+
+  const merged: SearchHit[] = [];
+  for (const list of byDoc.values()) {
+    list.sort((a, b) => a.start_line - b.start_line);
+    for (const hit of list) {
+      const prev = merged.at(-1);
+      if (
+        prev &&
+        prev.document_id === hit.document_id &&
+        hit.start_line <= prev.end_line + 3 &&
+        prev.content.length + hit.content.length + 2 <= MAX_MERGED_CHUNK_CHARS
+      ) {
+        prev.content = mergeOverlappingContent(prev, hit);
+        prev.end_line = Math.max(prev.end_line, hit.end_line);
+        prev.score = Math.max(prev.score, hit.score);
+        if (hit.section_path && prev.section_path && hit.section_path !== prev.section_path) {
+          prev.section_path = `${prev.section_path} / ${hit.section_path}`;
+        } else if (!prev.section_path && hit.section_path) {
+          prev.section_path = hit.section_path;
+        }
+      } else {
+        merged.push({ ...hit });
+      }
+    }
+  }
+
+  return merged.sort((a, b) => b.score - a.score).slice(0, MAX_RETURNED_HITS);
+}
+
+function mergeOverlappingContent(prev: SearchHit, next: SearchHit): string {
+  if (next.start_line > prev.end_line) {
+    return `${prev.content}\n${next.content}`;
+  }
+  const overlapLines = prev.end_line - next.start_line + 1;
+  const nextLines = next.content.split("\n");
+  const tail = nextLines.slice(Math.max(0, overlapLines));
+  return tail.length > 0 ? `${prev.content}\n${tail.join("\n")}` : prev.content;
 }
 
 function formatCitation(hit: SearchHit): string {
