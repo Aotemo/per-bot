@@ -138,6 +138,117 @@ describe("CodeBuddy CLI adapter", () => {
     expect(withoutTools).toEqual({ text: null, toolCalls: [] });
   });
 
+  it("parses double-pipe DeepSeek DSML calls, self-closing invokes, and non-string params", async () => {
+    const listFilesTool: ToolDefinition = {
+      name: "list_repo_files",
+      description: "List repo files.",
+      parameters: {
+        type: "object",
+        properties: { repo: { type: "string" } },
+      },
+    };
+    const readFileTool: ToolDefinition = {
+      name: "read_repo_file",
+      description: "Read repo file.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: { type: "string" },
+          startLine: { type: "number" },
+        },
+      },
+    };
+    const listDocsTool: ToolDefinition = {
+      name: "list_documents",
+      description: "List documents.",
+      parameters: { type: "object", properties: {} },
+    };
+
+    const dsmlOutput = [
+      "<｜｜DSML｜｜ calls>",
+      '<｜｜DSML｜｜ invoke name="list_repo_files">',
+      '<｜｜DSML｜｜ parameter name="repo" string="true">Aotemo/per-bot</｜｜DSML｜｜ parameter>',
+      "</｜｜DSML｜｜ invoke>",
+      '<｜｜DSML｜｜ invoke name="read_repo_file">',
+      '<｜｜DSML｜｜ parameter string="false" name="startLine">42</｜｜DSML｜｜ parameter>',
+      '<｜｜DSML｜｜ parameter name="path">src/main.ts</｜｜DSML｜｜ parameter>',
+      "</｜｜DSML｜｜ invoke>",
+      '<｜｜DSML｜｜ invoke name="list_documents" />',
+      "</｜｜DSML｜｜ calls>",
+    ].join("\n");
+
+    const runCommand: CliCommandRunner = async () => ({
+      stdout: JSON.stringify([{ type: "result", is_error: false, result: dsmlOutput }]),
+      stderr: "",
+    });
+
+    const llm = createCodeBuddyCliLlm({ runCommand });
+    const withTools = await llm.chat({
+      model: "deepseek-v4.1-flash",
+      messages: [{ role: "user", content: "当前项目结构" }],
+      tools: [listFilesTool, readFileTool, listDocsTool],
+    });
+    expect(withTools).toEqual({
+      text: null,
+      toolCalls: [
+        {
+          id: "call_0",
+          name: "list_repo_files",
+          arguments: { repo: "Aotemo/per-bot" },
+        },
+        {
+          id: "call_1",
+          name: "read_repo_file",
+          arguments: { startLine: 42, path: "src/main.ts" },
+        },
+        {
+          id: "call_2",
+          name: "list_documents",
+          arguments: {},
+        },
+      ],
+    });
+
+    const withoutTools = await llm.chat({
+      model: "deepseek-v4.1-flash",
+      messages: [{ role: "user", content: "当前项目结构" }],
+      tools: [],
+    });
+    expect(withoutTools).toEqual({ text: null, toolCalls: [] });
+  });
+
+  it("unwraps nested arguments wrapper emitted inside DSML calls", async () => {
+    const dsmlOutput = [
+      "<｜｜DSML｜｜ calls>",
+      '<｜｜DSML｜｜ invoke name="search_knowledge_base">',
+      '<｜｜DSML｜｜ parameter name="arguments" string="false">{"query":"项目结构"}</｜｜DSML｜｜ parameter>',
+      "</｜｜DSML｜｜ invoke>",
+      "</｜｜DSML｜｜ calls>",
+    ].join("\n");
+
+    const runCommand: CliCommandRunner = async () => ({
+      stdout: JSON.stringify([{ type: "result", is_error: false, result: dsmlOutput }]),
+      stderr: "",
+    });
+
+    const llm = createCodeBuddyCliLlm({ runCommand });
+    const response = await llm.chat({
+      model: "deepseek-v4.1-flash",
+      messages: [{ role: "user", content: "当前项目结构" }],
+      tools: [SEARCH_TOOL],
+    });
+    expect(response).toEqual({
+      text: null,
+      toolCalls: [
+        {
+          id: "call_0",
+          name: "search_knowledge_base",
+          arguments: { query: "项目结构" },
+        },
+      ],
+    });
+  });
+
   it("throws when codebuddy returns an error result event", async () => {
     const runCommand: CliCommandRunner = async () => ({
       stdout: JSON.stringify([{ type: "result", is_error: true, result: "quota exceeded" }]),

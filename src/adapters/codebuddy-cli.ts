@@ -203,28 +203,74 @@ function extractResultText(stdout: string): string {
   return "";
 }
 
-const DSML_INVOKE_REGEX =
-  /<[|｜]DSML[|｜]\s*invoke\s+name="([^"]+)"\s*>([\s\S]*?)<\/[|｜]DSML[|｜]\s*invoke\s*>/g;
-const DSML_PARAM_REGEX =
-  /<[|｜]DSML[|｜]\s*parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?\s*>([\s\S]*?)<\/[|｜]DSML[|｜]\s*parameter\s*>/g;
-const DSML_BLOCK_REGEX =
-  /<[|｜]DSML[|｜]\s*(?:function_)?calls\s*>[\s\S]*?<\/[|｜]DSML[|｜]\s*(?:function_)?calls\s*>/g;
+const DSML_OPEN = "<\\s*[|｜│]+\\s*DSML\\s*[|｜│]+\\s*";
+const DSML_CLOSE = "<\\s*\\/\\s*[|｜│]+\\s*DSML\\s*[|｜│]+\\s*";
+const DSML_INVOKE_REGEX = new RegExp(
+  `${DSML_OPEN}invoke\\s+name=["']([^"']+)["']\\s*(?:\\/>|>([\\s\\S]*?)${DSML_CLOSE}invoke\\s*>)`,
+  "g",
+);
+const DSML_PARAM_REGEX = new RegExp(
+  `${DSML_OPEN}parameter\\s+([^>]*?)>([\\s\\S]*?)${DSML_CLOSE}parameter\\s*>`,
+  "g",
+);
+const DSML_BLOCK_REGEX = new RegExp(
+  `${DSML_OPEN}(?:function_)?calls\\s*>[\\s\\S]*?${DSML_CLOSE}(?:function_)?calls\\s*>`,
+  "g",
+);
+const DSML_ATTR_NAME_REGEX = /\bname=["']([^"']+)["']/;
+const DSML_ATTR_STRING_REGEX = /\bstring=["'](true|false)["']/;
 
-function parseDsmlToolCalls(text: string, allowedNames: Set<string>): ToolCall[] {
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function unwrapNestedArguments(
+  args: Record<string, unknown>,
+  tool: ToolDefinition,
+): Record<string, unknown> {
+  const keys = Object.keys(args);
+  if (keys.length !== 1 || keys[0] !== "arguments") {
+    return args;
+  }
+  const declaredProps = isPlainObject(tool.parameters.properties) ? tool.parameters.properties : {};
+  if ("arguments" in declaredProps) {
+    return args;
+  }
+  const inner = args.arguments;
+  if (isPlainObject(inner)) {
+    return inner;
+  }
+  if (typeof inner === "string") {
+    try {
+      const parsed: unknown = JSON.parse(inner);
+      if (isPlainObject(parsed)) {
+        return parsed;
+      }
+    } catch {
+      // Keep original arguments if inner string is not a JSON object.
+    }
+  }
+  return args;
+}
+
+function parseDsmlToolCalls(text: string, toolByName: Map<string, ToolDefinition>): ToolCall[] {
   const toolCalls: ToolCall[] = [];
   DSML_INVOKE_REGEX.lastIndex = 0;
   let invokeMatch = DSML_INVOKE_REGEX.exec(text);
   while (invokeMatch !== null) {
     const name = invokeMatch[1]?.trim();
     const body = invokeMatch[2] ?? "";
-    if (name && allowedNames.has(name)) {
+    const tool = name ? toolByName.get(name) : undefined;
+    if (name && tool) {
       const args: Record<string, unknown> = {};
       DSML_PARAM_REGEX.lastIndex = 0;
       let paramMatch = DSML_PARAM_REGEX.exec(body);
       while (paramMatch !== null) {
-        const paramName = paramMatch[1]?.trim();
-        const isString = paramMatch[2] !== "false";
-        const rawValue = (paramMatch[3] ?? "").trim();
+        const attrs = paramMatch[1] ?? "";
+        const paramName = DSML_ATTR_NAME_REGEX.exec(attrs)?.[1]?.trim();
+        const stringAttr = DSML_ATTR_STRING_REGEX.exec(attrs)?.[1];
+        const isString = stringAttr !== "false";
+        const rawValue = (paramMatch[2] ?? "").trim();
         if (paramName) {
           if (isString) {
             args[paramName] = rawValue;
@@ -241,7 +287,7 @@ function parseDsmlToolCalls(text: string, allowedNames: Set<string>): ToolCall[]
       toolCalls.push({
         id: `call_${toolCalls.length}`,
         name,
-        arguments: args,
+        arguments: unwrapNestedArguments(args, tool),
       });
     }
     invokeMatch = DSML_INVOKE_REGEX.exec(text);
@@ -256,8 +302,8 @@ function parseChatResponse(rawText: string, tools: ToolDefinition[]): ChatRespon
   }
 
   if (tools.length > 0) {
-    const allowedNames = new Set(tools.map((tool) => tool.name));
-    const dsmlCalls = parseDsmlToolCalls(cleaned, allowedNames);
+    const toolByName = new Map(tools.map((tool) => [tool.name, tool]));
+    const dsmlCalls = parseDsmlToolCalls(cleaned, toolByName);
     if (dsmlCalls.length > 0) {
       return { text: null, toolCalls: dsmlCalls };
     }
@@ -276,19 +322,18 @@ function parseChatResponse(rawText: string, tools: ToolDefinition[]): ChatRespon
               continue;
             }
             const record = rawCall as { name?: unknown; arguments?: unknown };
-            if (typeof record.name !== "string" || !allowedNames.has(record.name)) {
+            if (typeof record.name !== "string") {
               continue;
             }
-            const args =
-              typeof record.arguments === "object" &&
-              record.arguments !== null &&
-              !Array.isArray(record.arguments)
-                ? (record.arguments as Record<string, unknown>)
-                : {};
+            const tool = toolByName.get(record.name);
+            if (!tool) {
+              continue;
+            }
+            const args = isPlainObject(record.arguments) ? record.arguments : {};
             toolCalls.push({
               id: `call_${toolCalls.length}`,
               name: record.name,
-              arguments: args,
+              arguments: unwrapNestedArguments(args, tool),
             });
           }
           if (toolCalls.length > 0) {
@@ -301,7 +346,7 @@ function parseChatResponse(rawText: string, tools: ToolDefinition[]): ChatRespon
     }
   }
 
-  const sanitized = cleaned.replace(DSML_BLOCK_REGEX, "").trim();
+  const sanitized = cleaned.replace(DSML_BLOCK_REGEX, "").replace(DSML_INVOKE_REGEX, "").trim();
   return { text: sanitized || null, toolCalls: [] };
 }
 
