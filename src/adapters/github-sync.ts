@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import {
@@ -89,14 +89,23 @@ export function createGitRepositorySync(options: GitRepositorySyncOptions): Repo
   }
 
   return {
-    async sync(repository: string): Promise<RepositorySyncResult> {
+    async sync(
+      repository: string,
+      syncOptions: { deferMarkerCommit?: boolean } = {},
+    ): Promise<RepositorySyncResult> {
       mkdirSync(options.cloneRoot, { recursive: true });
       const { repoDir, shaMarkerPath } = repoPaths(repository);
 
       if (!existsSync(join(repoDir, ".git"))) {
         await git(["clone", "--quiet", resolveUrl(repository), repoDir]);
       } else {
-        await git(["pull", "--ff-only", "--quiet"], repoDir);
+        const currentBranch = await getBranch(repoDir);
+        await git(["fetch", "--quiet", "--prune", "origin"], repoDir);
+        try {
+          await git(["reset", "--hard", `origin/${currentBranch}`], repoDir);
+        } catch {
+          await git(["pull", "--ff-only", "--quiet"], repoDir);
+        }
       }
 
       const branch = await getBranch(repoDir);
@@ -108,31 +117,40 @@ export function createGitRepositorySync(options: GitRepositorySyncOptions): Repo
 
       // Only prose docs (.md/.txt/.pdf) are returned for vector/FTS indexing; source code stays
       // on disk in the local clone and is queried directly via grep/list/read tools.
-      if (!prevSha) {
+      let usedIncrementalDiff = false;
+      if (prevSha && prevSha !== headSha) {
+        try {
+          const diff = await git(["diff", "--name-status", prevSha, headSha], repoDir);
+          usedIncrementalDiff = true;
+          for (const line of diff.split("\n")) {
+            if (!line.trim()) {
+              continue;
+            }
+            const parts = line.split("\t");
+            const status = parts[0] ?? "";
+            if (status.startsWith("R") && parts[1] && parts[2]) {
+              deletedFiles.push(parts[1]);
+              if (isRepositoryProseDoc(parts[2])) {
+                changedPaths.add(parts[2]);
+              }
+            } else if (status === "D" && parts[1]) {
+              deletedFiles.push(parts[1]);
+            } else if (parts[1] && isRepositoryProseDoc(parts[1])) {
+              changedPaths.add(parts[1]);
+            }
+          }
+        } catch {
+          // prevSha may no longer exist after a remote force-push; fall back to full file listing.
+          usedIncrementalDiff = false;
+        }
+      }
+
+      if (!prevSha || (prevSha !== headSha && !usedIncrementalDiff)) {
         const listed = await git(["ls-files"], repoDir);
         for (const line of listed.split("\n")) {
           const path = line.trim();
           if (path && isRepositoryProseDoc(path)) {
             changedPaths.add(path);
-          }
-        }
-      } else if (prevSha !== headSha) {
-        const diff = await git(["diff", "--name-status", prevSha, headSha], repoDir);
-        for (const line of diff.split("\n")) {
-          if (!line.trim()) {
-            continue;
-          }
-          const parts = line.split("\t");
-          const status = parts[0] ?? "";
-          if (status.startsWith("R") && parts[1] && parts[2]) {
-            deletedFiles.push(parts[1]);
-            if (isRepositoryProseDoc(parts[2])) {
-              changedPaths.add(parts[2]);
-            }
-          } else if (status === "D" && parts[1]) {
-            deletedFiles.push(parts[1]);
-          } else if (parts[1] && isRepositoryProseDoc(parts[1])) {
-            changedPaths.add(parts[1]);
           }
         }
       }
@@ -157,9 +175,24 @@ export function createGitRepositorySync(options: GitRepositorySyncOptions): Repo
         });
       }
 
-      writeFileSync(shaMarkerPath, headSha, "utf8");
+      const commitSyncState = () => {
+        writeFileSync(shaMarkerPath, headSha, "utf8");
+      };
+      if (!syncOptions.deferMarkerCommit) {
+        commitSyncState();
+      }
 
-      return { branch, changedFiles, deletedFiles };
+      return { branch, changedFiles, deletedFiles, commitSyncState };
+    },
+
+    removeClone(repository: string) {
+      const { repoDir, shaMarkerPath } = repoPaths(repository);
+      if (existsSync(repoDir)) {
+        rmSync(repoDir, { recursive: true, force: true });
+      }
+      if (existsSync(shaMarkerPath)) {
+        rmSync(shaMarkerPath, { force: true });
+      }
     },
 
     async listFiles(repository: string, pathPrefix?: string) {
