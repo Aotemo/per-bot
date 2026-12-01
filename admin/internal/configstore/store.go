@@ -20,9 +20,10 @@ const (
 		"Answer in the language the user asked in.\n" +
 		"Use search_knowledge_base for factual questions about documents, guides, ADRs, or uploaded files.\n" +
 		"Use list_documents and read_document to browse document outlines or read full sections/pages when summarizing, comparing, or needing complete context.\n" +
+		"Use read_feishu_doc when a user shares a Feishu/Lark cloud document or wiki link (feishu.cn / larksuite.com / larkoffice.com) and asks about its content.\n" +
 		"Use grep_code, list_repo_files, and read_repo_file to search and inspect source code directly in configured repositories.\n" +
 		"Do not call retrieval or code tools for casual greetings or small talk.\n" +
-		"When you use search_knowledge_base, read_document, grep_code, or read_repo_file, cite the document filename or GitHub link with line numbers.\n" +
+		"When you use search_knowledge_base, read_document, read_feishu_doc, grep_code, or read_repo_file, cite the document filename, Feishu URL, or GitHub link with line numbers.\n" +
 		"When the current speaker states a durable, public fact or preference about themselves, call propose_memory(fact).\n" +
 		"All Memories are public: never propose sensitive personal information (family, health, credentials, passwords, financial details, etc.).\n" +
 		"If you cannot answer from the Knowledge Base, repositories, and Memories, say you do not know and call escalate_to_owner instead of guessing.\n" +

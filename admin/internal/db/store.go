@@ -25,6 +25,29 @@ type Counts struct {
 	PendingProposals int
 	PendingIndexJobs int
 	FailedIndexJobs  int
+	OpenEscalations  int
+}
+
+type DocumentCardInfo struct {
+	CardID         string
+	Name           string
+	UploaderOpenID string
+}
+
+type EscalationItem struct {
+	ID             int64   `json:"id"`
+	TopicID        string  `json:"topicId"`
+	ChatID         string  `json:"chatId"`
+	ChatType       string  `json:"chatType"`
+	MessageID      *string `json:"messageId"`
+	AskerOpenID    string  `json:"askerOpenId"`
+	AskerName      *string `json:"askerName"`
+	Question       string  `json:"question"`
+	Reason         string  `json:"reason"`
+	Status         string  `json:"status"`
+	ResolutionNote *string `json:"resolutionNote"`
+	CreatedAt      int64   `json:"createdAt"`
+	ResolvedAt     *int64  `json:"resolvedAt"`
 }
 
 type KnownUser struct {
@@ -101,6 +124,7 @@ type ConversationListItem struct {
 	TopicID         string        `json:"topicId"`
 	ChatID          string        `json:"chatId"`
 	ChatType        string        `json:"chatType"`
+	Title           *string       `json:"title"`
 	CreatedAt       int64         `json:"createdAt"`
 	LastMessageAt   int64         `json:"lastMessageAt"`
 	LastExtractedAt *int64        `json:"lastExtractedAt"`
@@ -124,6 +148,7 @@ type ConversationDetail struct {
 	TopicID               string                `json:"topicId"`
 	ChatID                string                `json:"chatId"`
 	ChatType              string                `json:"chatType"`
+	Title                 *string               `json:"title"`
 	CreatedAt             int64                 `json:"createdAt"`
 	LastMessageAt         int64                 `json:"lastMessageAt"`
 	LastExtractedAt       *int64                `json:"lastExtractedAt"`
@@ -173,9 +198,11 @@ func ensureSchema(db *sql.DB) error {
 			topic_id TEXT PRIMARY KEY,
 			chat_id TEXT NOT NULL,
 			chat_type TEXT NOT NULL,
+			title TEXT,
 			created_at INTEGER NOT NULL,
 			last_message_at INTEGER NOT NULL,
 			last_extracted_at INTEGER,
+			last_extracted_message_id INTEGER,
 			summary TEXT,
 			summary_until_message_id INTEGER
 		);
@@ -204,6 +231,7 @@ func ensureSchema(db *sql.DB) error {
 			file_path TEXT,
 			content TEXT NOT NULL,
 			status TEXT NOT NULL DEFAULT 'pending',
+			card_id TEXT,
 			created_at INTEGER NOT NULL,
 			updated_at INTEGER NOT NULL
 		);
@@ -251,7 +279,58 @@ func ensureSchema(db *sql.DB) error {
 			expires_at INTEGER NOT NULL,
 			resolved_at INTEGER
 		);
+		CREATE TABLE IF NOT EXISTS escalations (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			topic_id TEXT NOT NULL,
+			chat_id TEXT NOT NULL,
+			chat_type TEXT NOT NULL,
+			message_id TEXT,
+			asker_open_id TEXT NOT NULL,
+			asker_name TEXT,
+			question TEXT NOT NULL,
+			reason TEXT NOT NULL,
+			status TEXT NOT NULL DEFAULT 'open',
+			resolution_note TEXT,
+			created_at INTEGER NOT NULL,
+			resolved_at INTEGER
+		);
+		CREATE INDEX IF NOT EXISTS idx_escalations_status ON escalations(status, created_at);
 	`)
+	if err != nil {
+		return err
+	}
+	if err := ensureColumn(db, "conversations", "last_extracted_message_id", "INTEGER"); err != nil {
+		return err
+	}
+	if err := ensureColumn(db, "conversations", "title", "TEXT"); err != nil {
+		return err
+	}
+	if err := ensureColumn(db, "documents", "card_id", "TEXT"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func ensureColumn(db *sql.DB, table, column, colType string) error {
+	rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == column {
+			return nil
+		}
+	}
+	_, err = db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, colType))
 	return err
 }
 
@@ -275,6 +354,9 @@ func (s *Store) GetCounts(nowMs int64) (Counts, error) {
 		return Counts{}, err
 	}
 	if err := s.sqlDB.QueryRow(`SELECT COUNT(*) FROM index_jobs WHERE status = 'failed'`).Scan(&c.FailedIndexJobs); err != nil {
+		return Counts{}, err
+	}
+	if err := s.sqlDB.QueryRow(`SELECT COUNT(*) FROM escalations WHERE status = 'open'`).Scan(&c.OpenEscalations); err != nil {
 		return Counts{}, err
 	}
 	return c, nil
@@ -713,6 +795,39 @@ func (s *Store) AdoptProposal(id int64, editedContent *string, nowMs int64) (int
 	return memoryID, nil
 }
 
+func (s *Store) BatchResolveProposals(ids []int64, action string, nowMs int64) (int, []int64, error) {
+	if action != "approve" && action != "reject" {
+		return 0, nil, ErrConflict
+	}
+	resolved := 0
+	var cardProposalIDs []int64
+	seen := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		var hasCard bool
+		var err error
+		if action == "approve" {
+			hasCard, err = s.ApproveProposal(id, nil, nowMs)
+		} else {
+			hasCard, err = s.RejectProposal(id, nowMs)
+		}
+		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrConflict) {
+			continue
+		}
+		if err != nil {
+			return resolved, cardProposalIDs, err
+		}
+		resolved++
+		if hasCard {
+			cardProposalIDs = append(cardProposalIDs, id)
+		}
+	}
+	return resolved, cardProposalIDs, nil
+}
+
 func (s *Store) ListRepoSyncStates() ([]RepoSyncState, error) {
 	rows, err := s.sqlDB.Query(`SELECT repo_name, last_synced_at, branch FROM repo_sync_state ORDER BY repo_name ASC`)
 	if err != nil {
@@ -913,31 +1028,63 @@ func (s *Store) UploadOwnerDocument(ownerOpenID, name, content string, nowMs int
 	return docID, nil
 }
 
-func (s *Store) PromoteDocument(id, nowMs int64) error {
+func (s *Store) PromoteDocument(id, nowMs int64) (DocumentCardInfo, error) {
+	var info DocumentCardInfo
+	var cardID sql.NullString
+	err := s.sqlDB.QueryRow(
+		`SELECT name, uploader_open_id, card_id FROM documents WHERE id = ? AND kind = 'supplementary'`,
+		id,
+	).Scan(&info.Name, &info.UploaderOpenID, &cardID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return DocumentCardInfo{}, ErrNotFound
+	}
+	if err != nil {
+		return DocumentCardInfo{}, err
+	}
+	if cardID.Valid {
+		info.CardID = cardID.String
+	}
+
 	res, err := s.sqlDB.Exec(
 		`UPDATE documents SET kind = 'promoted', updated_at = ? WHERE id = ? AND kind = 'supplementary'`,
 		nowMs, id,
 	)
 	if err != nil {
-		return err
+		return DocumentCardInfo{}, err
 	}
 	affected, _ := res.RowsAffected()
 	if affected == 0 {
-		return ErrNotFound
+		return DocumentCardInfo{}, ErrNotFound
 	}
-	return nil
+	return info, nil
 }
 
-func (s *Store) DeleteDocument(id int64) error {
+func (s *Store) DeleteDocument(id int64) (DocumentCardInfo, error) {
+	var info DocumentCardInfo
+	var cardID sql.NullString
+	err := s.sqlDB.QueryRow(
+		`SELECT name, uploader_open_id, card_id FROM documents WHERE id = ?`,
+		id,
+	).Scan(&info.Name, &info.UploaderOpenID, &cardID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return DocumentCardInfo{}, ErrNotFound
+	}
+	if err != nil {
+		return DocumentCardInfo{}, err
+	}
+	if cardID.Valid {
+		info.CardID = cardID.String
+	}
+
 	res, err := s.sqlDB.Exec(`DELETE FROM documents WHERE id = ?`, id)
 	if err != nil {
-		return err
+		return DocumentCardInfo{}, err
 	}
 	affected, _ := res.RowsAffected()
 	if affected == 0 {
-		return ErrNotFound
+		return DocumentCardInfo{}, ErrNotFound
 	}
-	return nil
+	return info, nil
 }
 
 func (s *Store) RequeueIndexJobs(scope string, nowMs int64) (int, error) {
@@ -965,8 +1112,8 @@ func (s *Store) RequeueIndexJobs(scope string, nowMs int64) (int, error) {
 		return int(affected), nil
 	}
 
-	// scope == "all": rebuild every document's embeddings (e.g. after embeddingModel change)
-	if _, err := tx.Exec(`DELETE FROM document_chunks`); err != nil {
+	// scope == "all": invalidate vector embeddings while keeping lexical FTS5 chunks live until rebuilt.
+	if _, err := tx.Exec(`UPDATE document_chunks SET has_embedding = 0, embedding = X''`); err != nil {
 		return 0, err
 	}
 	if _, err := tx.Exec(`DELETE FROM index_jobs WHERE status IN ('pending', 'failed')`); err != nil {
@@ -1005,6 +1152,7 @@ func (s *Store) ListConversations(q, chatType string) ([]ConversationListItem, e
 		like := "%" + trimmed + "%"
 		clauses = append(clauses, `(
 			c.topic_id LIKE ?
+			OR COALESCE(c.title, '') LIKE ?
 			OR COALESCE(c.summary, '') LIKE ?
 			OR EXISTS (
 				SELECT 1 FROM conversation_messages m
@@ -1012,12 +1160,12 @@ func (s *Store) ListConversations(q, chatType string) ([]ConversationListItem, e
 				  AND (m.content LIKE ? OR COALESCE(m.sender_name, '') LIKE ? OR COALESCE(m.sender_open_id, '') LIKE ?)
 			)
 		)`)
-		args = append(args, like, like, like, like, like)
+		args = append(args, like, like, like, like, like, like)
 	}
 
 	query := `
 		SELECT
-			c.topic_id, c.chat_id, c.chat_type, c.created_at, c.last_message_at,
+			c.topic_id, c.chat_id, c.chat_type, c.title, c.created_at, c.last_message_at,
 			c.last_extracted_at,
 			CASE WHEN c.summary IS NOT NULL AND c.summary != '' THEN 1 ELSE 0 END AS has_summary,
 			(SELECT COUNT(*) FROM conversation_messages m WHERE m.topic_id = c.topic_id) AS msg_count,
@@ -1038,13 +1186,18 @@ func (s *Store) ListConversations(q, chatType string) ([]ConversationListItem, e
 	items := []ConversationListItem{}
 	for rows.Next() {
 		var item ConversationListItem
+		var title sql.NullString
 		var lastExtracted sql.NullInt64
 		var hasSummary int
 		if err := rows.Scan(
-			&item.TopicID, &item.ChatID, &item.ChatType, &item.CreatedAt, &item.LastMessageAt,
+			&item.TopicID, &item.ChatID, &item.ChatType, &title, &item.CreatedAt, &item.LastMessageAt,
 			&lastExtracted, &hasSummary, &item.MessageCount, &item.Preview,
 		); err != nil {
 			return nil, err
+		}
+		if title.Valid && strings.TrimSpace(title.String) != "" {
+			v := strings.TrimSpace(title.String)
+			item.Title = &v
 		}
 		if lastExtracted.Valid {
 			v := lastExtracted.Int64
@@ -1055,23 +1208,42 @@ func (s *Store) ListConversations(q, chatType string) ([]ConversationListItem, e
 		items = append(items, item)
 	}
 
-	for i := range items {
-		spRows, err := s.sqlDB.Query(`
-			SELECT DISTINCT sender_open_id, sender_name
+	if len(items) > 0 {
+		placeholders := make([]string, len(items))
+		topicArgs := make([]any, len(items))
+		indexByTopic := make(map[string]int, len(items))
+		for i := range items {
+			placeholders[i] = "?"
+			topicArgs[i] = items[i].TopicID
+			indexByTopic[items[i].TopicID] = i
+		}
+		spQuery := fmt.Sprintf(`
+			SELECT DISTINCT topic_id, sender_open_id, sender_name
 			FROM conversation_messages
-			WHERE topic_id = ? AND role = 'user' AND sender_open_id IS NOT NULL
-			ORDER BY sender_open_id ASC
-		`, items[i].TopicID)
+			WHERE topic_id IN (%s) AND role = 'user' AND sender_open_id IS NOT NULL
+			ORDER BY topic_id ASC, sender_open_id ASC
+		`, strings.Join(placeholders, ","))
+		spRows, err := s.sqlDB.Query(spQuery, topicArgs...)
 		if err != nil {
 			return nil, err
 		}
-		seen := map[string]bool{}
+		defer spRows.Close()
+
+		seenByTopic := make(map[string]map[string]bool, len(items))
 		for spRows.Next() {
-			var openID string
+			var topicID, openID string
 			var senderName sql.NullString
-			if err := spRows.Scan(&openID, &senderName); err != nil {
-				_ = spRows.Close()
+			if err := spRows.Scan(&topicID, &openID, &senderName); err != nil {
 				return nil, err
+			}
+			idx, ok := indexByTopic[topicID]
+			if !ok {
+				continue
+			}
+			seen := seenByTopic[topicID]
+			if seen == nil {
+				seen = make(map[string]bool)
+				seenByTopic[topicID] = seen
 			}
 			if seen[openID] {
 				continue
@@ -1085,12 +1257,302 @@ func (s *Store) ListConversations(q, chatType string) ([]ConversationListItem, e
 				copyName := n
 				namePtr = &copyName
 			}
-			items[i].Speakers = append(items[i].Speakers, SpeakerInfo{OpenID: openID, Name: namePtr})
+			items[idx].Speakers = append(items[idx].Speakers, SpeakerInfo{OpenID: openID, Name: namePtr})
 		}
-		_ = spRows.Close()
 	}
 
 	return items, nil
+}
+
+func (s *Store) DeleteConversation(topicID string) error {
+	res, err := s.sqlDB.Exec(`DELETE FROM conversations WHERE topic_id = ?`, topicID)
+	if err != nil {
+		return err
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) BatchDeleteConversations(topicIDs []string) (int, error) {
+	tx, err := s.sqlDB.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	deleted := 0
+	seen := make(map[string]bool, len(topicIDs))
+	for _, id := range topicIDs {
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" || seen[trimmed] {
+			continue
+		}
+		seen[trimmed] = true
+		res, err := tx.Exec(`DELETE FROM conversations WHERE topic_id = ?`, trimmed)
+		if err != nil {
+			return deleted, err
+		}
+		if affected, _ := res.RowsAffected(); affected > 0 {
+			deleted++
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return deleted, nil
+}
+
+func (s *Store) UpdateConversationTitle(topicID string, title string) error {
+	trimmed := strings.TrimSpace(title)
+	var titleArg any
+	if trimmed != "" {
+		titleArg = trimmed
+	}
+	res, err := s.sqlDB.Exec(`UPDATE conversations SET title = ? WHERE topic_id = ?`, titleArg, topicID)
+	if err != nil {
+		return err
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) UpdateConversationSummary(topicID string, summary string) error {
+	trimmed := strings.TrimSpace(summary)
+	if trimmed == "" {
+		res, err := s.sqlDB.Exec(
+			`UPDATE conversations SET summary = NULL, summary_until_message_id = NULL WHERE topic_id = ?`,
+			topicID,
+		)
+		if err != nil {
+			return err
+		}
+		if affected, _ := res.RowsAffected(); affected == 0 {
+			return ErrNotFound
+		}
+		return nil
+	}
+	var currentUntil sql.NullInt64
+	err := s.sqlDB.QueryRow(`SELECT summary_until_message_id FROM conversations WHERE topic_id = ?`, topicID).Scan(&currentUntil)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	var untilArg any
+	if currentUntil.Valid {
+		untilArg = currentUntil.Int64
+	} else {
+		var latestID sql.NullInt64
+		_ = s.sqlDB.QueryRow(`SELECT MAX(id) FROM conversation_messages WHERE topic_id = ?`, topicID).Scan(&latestID)
+		if latestID.Valid {
+			untilArg = latestID.Int64
+		}
+	}
+	_, err = s.sqlDB.Exec(
+		`UPDATE conversations SET summary = ?, summary_until_message_id = ? WHERE topic_id = ?`,
+		trimmed, untilArg, topicID,
+	)
+	return err
+}
+
+func (s *Store) UpdateConversationMessage(topicID string, messageID int64, content string) (ConversationMessage, error) {
+	trimmed := strings.TrimSpace(content)
+	res, err := s.sqlDB.Exec(
+		`UPDATE conversation_messages SET content = ? WHERE id = ? AND topic_id = ?`,
+		trimmed, messageID, topicID,
+	)
+	if err != nil {
+		return ConversationMessage{}, err
+	}
+	if affected, _ := res.RowsAffected(); affected == 0 {
+		return ConversationMessage{}, ErrNotFound
+	}
+	names, _ := s.resolveNames()
+	var m ConversationMessage
+	var msgID, senderID, senderName sql.NullString
+	err = s.sqlDB.QueryRow(`
+		SELECT id, message_id, role, sender_open_id, sender_name, content, created_at
+		FROM conversation_messages
+		WHERE id = ? AND topic_id = ?
+	`, messageID, topicID).Scan(&m.ID, &msgID, &m.Role, &senderID, &senderName, &m.Content, &m.CreatedAt)
+	if err != nil {
+		return ConversationMessage{}, err
+	}
+	if msgID.Valid {
+		v := msgID.String
+		m.MessageID = &v
+	}
+	if senderID.Valid {
+		v := senderID.String
+		m.SenderOpenID = &v
+	}
+	if senderName.Valid && senderName.String != "" {
+		v := senderName.String
+		m.SenderName = &v
+	} else if senderID.Valid {
+		if n, ok := names[senderID.String]; ok {
+			copyName := n
+			m.SenderName = &copyName
+		}
+	}
+	return m, nil
+}
+
+func (s *Store) DeleteConversationMessage(topicID string, messageID int64) error {
+	tx, err := s.sqlDB.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.Exec(`DELETE FROM conversation_messages WHERE id = ? AND topic_id = ?`, messageID, topicID)
+	if err != nil {
+		return err
+	}
+	if affected, _ := res.RowsAffected(); affected == 0 {
+		return ErrNotFound
+	}
+
+	// Keep summary_until_message_id consistent if the deleted message was the boundary.
+	var untilID sql.NullInt64
+	if err := tx.QueryRow(`SELECT summary_until_message_id FROM conversations WHERE topic_id = ?`, topicID).Scan(&untilID); err == nil && untilID.Valid && untilID.Int64 == messageID {
+		var prevID sql.NullInt64
+		_ = tx.QueryRow(`SELECT MAX(id) FROM conversation_messages WHERE topic_id = ? AND id < ?`, topicID, messageID).Scan(&prevID)
+		if prevID.Valid {
+			_, _ = tx.Exec(`UPDATE conversations SET summary_until_message_id = ? WHERE topic_id = ?`, prevID.Int64, topicID)
+		} else {
+			_, _ = tx.Exec(`UPDATE conversations SET summary_until_message_id = NULL WHERE topic_id = ?`, topicID)
+		}
+	}
+
+	var latestCreated sql.NullInt64
+	if err := tx.QueryRow(`SELECT MAX(created_at) FROM conversation_messages WHERE topic_id = ?`, topicID).Scan(&latestCreated); err == nil && latestCreated.Valid {
+		_, _ = tx.Exec(`UPDATE conversations SET last_message_at = ? WHERE topic_id = ?`, latestCreated.Int64, topicID)
+	}
+
+	return tx.Commit()
+}
+
+func (s *Store) ListEscalations(statusFilter, q string) ([]EscalationItem, error) {
+	names, err := s.resolveNames()
+	if err != nil {
+		return nil, err
+	}
+	var clauses []string
+	var args []any
+	if statusFilter == "open" || statusFilter == "resolved" {
+		clauses = append(clauses, "status = ?")
+		args = append(args, statusFilter)
+	}
+	if trimmed := strings.TrimSpace(q); trimmed != "" {
+		like := "%" + trimmed + "%"
+		clauses = append(clauses, "(question LIKE ? OR reason LIKE ? OR COALESCE(asker_name, '') LIKE ? OR asker_open_id LIKE ? OR COALESCE(resolution_note, '') LIKE ?)")
+		args = append(args, like, like, like, like, like)
+	}
+	query := `
+		SELECT id, topic_id, chat_id, chat_type, message_id, asker_open_id, asker_name,
+		       question, reason, status, resolution_note, created_at, resolved_at
+		FROM escalations
+	`
+	if len(clauses) > 0 {
+		query += " WHERE " + strings.Join(clauses, " AND ")
+	}
+	query += " ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, created_at DESC, id DESC LIMIT 200"
+
+	rows, err := s.sqlDB.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []EscalationItem{}
+	for rows.Next() {
+		var item EscalationItem
+		var msgID, askerName, note sql.NullString
+		var resolvedAt sql.NullInt64
+		if err := rows.Scan(
+			&item.ID, &item.TopicID, &item.ChatID, &item.ChatType, &msgID,
+			&item.AskerOpenID, &askerName, &item.Question, &item.Reason,
+			&item.Status, &note, &item.CreatedAt, &resolvedAt,
+		); err != nil {
+			return nil, err
+		}
+		if msgID.Valid {
+			v := msgID.String
+			item.MessageID = &v
+		}
+		if askerName.Valid && askerName.String != "" {
+			v := askerName.String
+			item.AskerName = &v
+		} else if n, ok := names[item.AskerOpenID]; ok {
+			copyName := n
+			item.AskerName = &copyName
+		}
+		if note.Valid {
+			v := note.String
+			item.ResolutionNote = &v
+		}
+		if resolvedAt.Valid {
+			v := resolvedAt.Int64
+			item.ResolvedAt = &v
+		}
+		out = append(out, item)
+	}
+	return out, nil
+}
+
+func (s *Store) ResolveEscalation(id int64, note string, nowMs int64) error {
+	trimmed := strings.TrimSpace(note)
+	var noteArg any
+	if trimmed != "" {
+		noteArg = trimmed
+	}
+	res, err := s.sqlDB.Exec(
+		`UPDATE escalations SET status = 'resolved', resolution_note = ?, resolved_at = ? WHERE id = ?`,
+		noteArg, nowMs, id,
+	)
+	if err != nil {
+		return err
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) ReopenEscalation(id int64) error {
+	res, err := s.sqlDB.Exec(
+		`UPDATE escalations SET status = 'open', resolved_at = NULL WHERE id = ?`,
+		id,
+	)
+	if err != nil {
+		return err
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) DeleteEscalation(id int64) error {
+	res, err := s.sqlDB.Exec(`DELETE FROM escalations WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func (s *Store) GetConversation(topicID string) (ConversationDetail, error) {
@@ -1100,13 +1562,13 @@ func (s *Store) GetConversation(topicID string) (ConversationDetail, error) {
 	}
 	var detail ConversationDetail
 	var lastExtracted, summaryUntil sql.NullInt64
-	var summary sql.NullString
+	var title, summary sql.NullString
 	err = s.sqlDB.QueryRow(`
-		SELECT topic_id, chat_id, chat_type, created_at, last_message_at, last_extracted_at, summary, summary_until_message_id
+		SELECT topic_id, chat_id, chat_type, title, created_at, last_message_at, last_extracted_at, summary, summary_until_message_id
 		FROM conversations
 		WHERE topic_id = ?
 	`, topicID).Scan(
-		&detail.TopicID, &detail.ChatID, &detail.ChatType, &detail.CreatedAt, &detail.LastMessageAt,
+		&detail.TopicID, &detail.ChatID, &detail.ChatType, &title, &detail.CreatedAt, &detail.LastMessageAt,
 		&lastExtracted, &summary, &summaryUntil,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1114,6 +1576,10 @@ func (s *Store) GetConversation(topicID string) (ConversationDetail, error) {
 	}
 	if err != nil {
 		return ConversationDetail{}, err
+	}
+	if title.Valid && strings.TrimSpace(title.String) != "" {
+		v := strings.TrimSpace(title.String)
+		detail.Title = &v
 	}
 	if lastExtracted.Valid {
 		v := lastExtracted.Int64
