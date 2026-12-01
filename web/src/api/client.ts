@@ -7,9 +7,11 @@ import type {
   ConversationListItem,
   DocumentDetail,
   DocumentsResponse,
+  EscalationItem,
   MemoriesResponse,
   MemoryItem,
   ProposalItem,
+  RetrievalDebugResult,
   SystemStatus,
   TestConnectionResult,
 } from "../types/api";
@@ -76,12 +78,12 @@ export const api = {
 
   getSystemStatus: () => request<SystemStatus>("/api/system/status"),
 
-  getMemories: (params: { user?: string; q?: string } = {}) => {
+  getMemories: (params: { user?: string; q?: string } = {}, signal?: AbortSignal) => {
     const query = new URLSearchParams();
     if (params.user) query.set("user", params.user);
     if (params.q) query.set("q", params.q);
     const qs = query.toString();
-    return request<MemoriesResponse>(`/api/memories${qs ? `?${qs}` : ""}`);
+    return request<MemoriesResponse>(`/api/memories${qs ? `?${qs}` : ""}`, { signal });
   },
   createMemory: (payload: { userOpenId: string; content: string }) =>
     request<MemoryItem>("/api/memories", {
@@ -112,6 +114,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify(content !== undefined ? { content } : {}),
     }),
+  batchProposals: (action: "approve" | "reject", ids: number[]) =>
+    request<{ ok: boolean; resolved: number; syncedCards: number }>("/api/proposals/batch", {
+      method: "POST",
+      body: JSON.stringify({ action, ids }),
+    }),
 
   getConfig: () => request<ConfigResponse>("/api/config"),
   updateConfig: (payload: ConfigUpdateRequest) =>
@@ -134,12 +141,12 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  getDocuments: (params: { kind?: string; q?: string } = {}) => {
+  getDocuments: (params: { kind?: string; q?: string } = {}, signal?: AbortSignal) => {
     const query = new URLSearchParams();
     if (params.kind && params.kind !== "all") query.set("kind", params.kind);
     if (params.q) query.set("q", params.q);
     const qs = query.toString();
-    return request<DocumentsResponse>(`/api/documents${qs ? `?${qs}` : ""}`);
+    return request<DocumentsResponse>(`/api/documents${qs ? `?${qs}` : ""}`, { signal });
   },
   getDocument: (id: number) => request<DocumentDetail>(`/api/documents/${id}`),
   uploadDocument: (file: File) => {
@@ -150,10 +157,24 @@ export const api = {
       { method: "POST", body: form },
     );
   },
+  importFeishuDoc: (url: string) =>
+    request<{
+      ok: boolean;
+      documentId: number;
+      name: string;
+      title: string;
+      url: string;
+      kind: string;
+    }>("/api/documents/import-feishu", {
+      method: "POST",
+      body: JSON.stringify({ url }),
+    }),
   promoteDocument: (id: number) =>
-    request<{ ok: boolean }>(`/api/documents/${id}/promote`, { method: "POST" }),
+    request<{ ok: boolean; cardSynced?: boolean }>(`/api/documents/${id}/promote`, {
+      method: "POST",
+    }),
   deleteDocument: (id: number) =>
-    request<{ ok: boolean }>(`/api/documents/${id}`, { method: "DELETE" }),
+    request<{ ok: boolean; cardSynced?: boolean }>(`/api/documents/${id}`, { method: "DELETE" }),
   reindexDocuments: (scope: "failed" | "all") =>
     request<{ ok: boolean; queued: number; triggered: boolean }>("/api/documents/reindex", {
       method: "POST",
@@ -164,21 +185,84 @@ export const api = {
       "/api/repos/sync",
       { method: "POST" },
     ),
+  debugSearch: (query: string) =>
+    request<RetrievalDebugResult>("/api/knowledge/search-debug", {
+      method: "POST",
+      body: JSON.stringify({ query }),
+    }),
 
-  getConversations: (params: { q?: string; chatType?: string } = {}) => {
+  getConversations: (params: { q?: string; chatType?: string } = {}, signal?: AbortSignal) => {
     const query = new URLSearchParams();
     if (params.q) query.set("q", params.q);
     if (params.chatType && params.chatType !== "all") query.set("chatType", params.chatType);
     const qs = query.toString();
     return request<{ conversations: ConversationListItem[] }>(
       `/api/conversations${qs ? `?${qs}` : ""}`,
+      { signal },
     );
   },
   getConversation: (topicId: string) =>
     request<ConversationDetail>(`/api/conversations/${encodeURIComponent(topicId)}`),
+  updateConversationTitle: (topicId: string, title: string) =>
+    request<{ ok: boolean }>(`/api/conversations/${encodeURIComponent(topicId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ title }),
+    }),
+  deleteConversation: (topicId: string) =>
+    request<{ ok: boolean }>(`/api/conversations/${encodeURIComponent(topicId)}`, {
+      method: "DELETE",
+    }),
+  batchDeleteConversations: (topicIds: string[]) =>
+    request<{ ok: boolean; deleted: number }>("/api/conversations/batch-delete", {
+      method: "POST",
+      body: JSON.stringify({ topicIds }),
+    }),
+  updateConversationSummary: (topicId: string, summary: string) =>
+    request<{ ok: boolean }>(`/api/conversations/${encodeURIComponent(topicId)}/summary`, {
+      method: "PUT",
+      body: JSON.stringify({ summary }),
+    }),
+  rebuildConversationSummary: (topicId: string) =>
+    request<{ ok: boolean; summary: string | null; summaryUntilMessageId: number | null }>(
+      `/api/conversations/${encodeURIComponent(topicId)}/rebuild-summary`,
+      { method: "POST" },
+    ),
+  updateConversationMessage: (topicId: string, messageId: number, content: string) =>
+    request<ConversationDetail["messages"][number]>(
+      `/api/conversations/${encodeURIComponent(topicId)}/messages/${messageId}`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ content }),
+      },
+    ),
+  deleteConversationMessage: (topicId: string, messageId: number) =>
+    request<{ ok: boolean }>(
+      `/api/conversations/${encodeURIComponent(topicId)}/messages/${messageId}`,
+      { method: "DELETE" },
+    ),
   extractConversation: (topicId: string) =>
     request<{ ok: boolean; proposalsCreated: number }>(
       `/api/conversations/${encodeURIComponent(topicId)}/extract`,
       { method: "POST" },
     ),
+
+  getEscalations: (params: { status?: string; q?: string } = {}, signal?: AbortSignal) => {
+    const query = new URLSearchParams();
+    if (params.status && params.status !== "all") query.set("status", params.status);
+    if (params.q) query.set("q", params.q);
+    const qs = query.toString();
+    return request<{ escalations: EscalationItem[] }>(
+      `/api/escalations${qs ? `?${qs}` : ""}`,
+      { signal },
+    );
+  },
+  resolveEscalation: (id: number, note?: string) =>
+    request<{ ok: boolean }>(`/api/escalations/${id}/resolve`, {
+      method: "POST",
+      body: JSON.stringify({ note: note ?? "" }),
+    }),
+  reopenEscalation: (id: number) =>
+    request<{ ok: boolean }>(`/api/escalations/${id}/reopen`, { method: "POST" }),
+  deleteEscalation: (id: number) =>
+    request<{ ok: boolean }>(`/api/escalations/${id}`, { method: "DELETE" }),
 };
