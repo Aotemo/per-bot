@@ -27,6 +27,7 @@ function toBotSettings(config: Config): BotSettings {
   return {
     ownerOpenId: config.ownerOpenId,
     repositories: config.repositories,
+    chatProvider: config.chatProvider,
     chatModel: config.chatModel,
     rateLimit: config.rateLimit,
     memory: config.memory,
@@ -278,9 +279,13 @@ async function main(): Promise<void> {
               };
             },
             syncProposalCard: (proposalId) => bot.syncProposalCard(proposalId),
-            syncRepositories: () => bot.syncRepositoriesNow(),
+            syncDocumentCard: (request) => bot.syncDocumentCard(request),
+            importFeishuDocument: (url) => bot.importFeishuDocument(url),
+            syncRepositories: () => bot.syncRepositoriesNow({ backgroundIndex: true }),
             reindexDocuments: () => bot.processIndexJobsNow(),
             extractConversation: (topicId) => bot.extractConversation(topicId),
+            rebuildConversationSummary: (topicId) => bot.rebuildConversationSummary(topicId),
+            debugSearch: (query) => bot.debugSearch(query),
             testConnection: (request) => runConnectionTest(currentConfig, currentLlm, request),
           },
         })

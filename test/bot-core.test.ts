@@ -116,7 +116,7 @@ describe("bot core — tracer bullet (#2)", () => {
     await bot.handle(privateMessage());
 
     expect(feishu.replies).toEqual([
-      { chatId: "oc_private", topicId: "om_1", text: "已经跑起来了。" },
+      { chatId: "oc_private", topicId: "om_1", text: "已经跑起来了。", format: "markdown" },
     ]);
     expect(llm.requests).toHaveLength(1);
     const request = llm.requests[0];
@@ -133,7 +133,12 @@ describe("bot core — tracer bullet (#2)", () => {
     await bot.handle(privateMessage({ topicId: "om_topic_root" }));
 
     expect(feishu.replies).toEqual([
-      { chatId: "oc_private", topicId: "om_topic_root", text: "在话题里回答。" },
+      {
+        chatId: "oc_private",
+        topicId: "om_topic_root",
+        text: "在话题里回答。",
+        format: "markdown",
+      },
     ]);
   });
 });
@@ -145,7 +150,12 @@ describe("bot core — authorization and @-only triggering (#3)", () => {
     await bot.handle(groupMessage());
 
     expect(feishu.replies).toEqual([
-      { chatId: ALLOWED_GROUP_ID, topicId: "om_root_1", text: "运行 npm start 即可。" },
+      {
+        chatId: ALLOWED_GROUP_ID,
+        topicId: "om_root_1",
+        text: "运行 npm start 即可。",
+        format: "markdown",
+      },
     ]);
   });
 
@@ -169,7 +179,7 @@ describe("bot core — authorization and @-only triggering (#3)", () => {
     );
 
     expect(feishu.replies).toEqual([
-      { chatId: "oc_member_private", topicId: "om_1", text: "私聊回复。" },
+      { chatId: "oc_member_private", topicId: "om_1", text: "私聊回复。", format: "markdown" },
     ]);
   });
 
@@ -1172,6 +1182,22 @@ describe("bot core — Escalation to the Owner (#10)", () => {
     expect(feishu.replies[0]?.text).toContain("不知道");
     expect(feishu.replies[0]?.text).not.toContain(`@${OWNER_OPEN_ID}`);
     expect(feishu.replies[0]?.text).not.toContain("<at");
+  });
+
+  it("strips card-style and plain-text @-mentions of the Owner in group replies", async () => {
+    const { bot, feishu } = buildBot([
+      {
+        text: `请联系 <at id="${OWNER_OPEN_ID}"></at> 或 <at id=${OWNER_OPEN_ID}>Owner</at> 或 <at user_id="${OWNER_OPEN_ID}"></at> 或 @${OWNER_OPEN_ID}。`,
+      },
+    ]);
+
+    await bot.handle(groupMessage({ topicId: "om_at_topic", messageId: "om_at_q" }));
+
+    expect(feishu.replies).toHaveLength(1);
+    expect(feishu.replies[0]?.format).toBe("markdown");
+    expect(feishu.replies[0]?.text).toBe(
+      "请联系 the Owner 或 the Owner 或 the Owner 或 the Owner。",
+    );
   });
 });
 

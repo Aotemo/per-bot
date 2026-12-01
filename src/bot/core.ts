@@ -1,3 +1,4 @@
+import { splitMarkdownForCards } from "../adapters/feishu";
 import type {
   InboundCardAction,
   InboundEvent,
@@ -16,12 +17,13 @@ import {
 } from "../knowledge/chunker";
 import {
   extractDocumentText,
+  isIndexableTextContent,
   isRepositoryProseDoc,
   isSupportedFileName,
   serializeEmbedding,
 } from "../knowledge/documents";
 import type { Clock } from "../ports/clock";
-import type { FeishuPort, GroupMember } from "../ports/feishu";
+import type { FeishuCloudDoc, FeishuPort, GroupMember } from "../ports/feishu";
 import type { ChatMessage, LlmPort, ToolDefinition } from "../ports/llm";
 import type { RepositorySyncPort } from "../ports/repository-sync";
 import type { RerankerPort } from "../ports/reranker";
@@ -57,6 +59,7 @@ export type ConversationSettings = {
 
 export type BotSettings = {
   ownerOpenId: string;
+  chatProvider?: "ollama" | "codebuddy-cli";
   chatModel: string;
   repositories?: string[];
   syncIntervalMs?: number;
@@ -95,18 +98,66 @@ export type RepoSyncSummary = {
   failures: Array<{ repo: string; error: string }>;
 };
 
+export type DebugHitItem = {
+  chunkId: number;
+  documentId: number;
+  kind: string;
+  name: string;
+  sectionPath: string | null;
+  startLine: number;
+  endLine: number;
+  score: number;
+  citation: string;
+  content: string;
+};
+
+export type RetrievalDebugResult = {
+  query: string;
+  ftsQuery: string | null;
+  embedAvailable: boolean;
+  rerankerConfigured: boolean;
+  rerankerUsed: boolean;
+  latencyMs: number;
+  vectorHits: DebugHitItem[];
+  ftsHits: DebugHitItem[];
+  rrfCandidates: DebugHitItem[];
+  rerankedHits: DebugHitItem[];
+  finalHits: DebugHitItem[];
+};
+
+export type ImportedFeishuDocResult = {
+  documentId: number;
+  name: string;
+  title: string;
+  url: string;
+  kind: "owner" | "supplementary";
+};
+
 export type Bot = {
   handle(event: InboundEvent): Promise<void>;
   tick(): Promise<void>;
   reload(next: BotReloadInput): void;
   syncProposalCard(proposalId: number): Promise<boolean>;
-  syncRepositoriesNow(): Promise<RepoSyncSummary>;
+  syncDocumentCard(input: {
+    cardId: string;
+    name: string;
+    uploaderOpenId: string;
+    action: "promoted" | "deleted";
+  }): Promise<boolean>;
+  syncRepositoriesNow(options?: { backgroundIndex?: boolean }): Promise<RepoSyncSummary>;
   processIndexJobsNow(): Promise<void>;
   extractConversation(topicId: string): Promise<{ proposalsCreated: number }>;
+  rebuildConversationSummary(
+    topicId: string,
+  ): Promise<{ summary: string | null; summaryUntilMessageId: number | null }>;
+  importFeishuDocument(url: string): Promise<ImportedFeishuDocResult>;
+  debugSearch(query: string): Promise<RetrievalDebugResult>;
   getStatus(): BotStatus;
 };
 
 const GROUP_CACHE_TTL_MS = 10 * 60 * 1000;
+const CLOUD_DOC_CACHE_TTL_MS = 3 * 60 * 1000;
+const MAX_CLOUD_DOC_CACHE_ENTRIES = 30;
 const DEFAULT_SYNC_INTERVAL_MS = 60 * 60 * 1000;
 const DEFAULT_RATE_LIMIT: RateLimitSettings = { maxRequests: 10, windowSeconds: 60 };
 const DEFAULT_MEMORY_SETTINGS: MemorySettings = { proposalTtlDays: 7, extractionIdleMinutes: 30 };
@@ -177,6 +228,29 @@ const READ_DOCUMENT_TOOL: ToolDefinition = {
       startLine: { type: "number", description: "1-based start line (default 1)" },
       endLine: { type: "number", description: "1-based inclusive end line (max 150 lines)" },
     },
+  },
+};
+
+const READ_FEISHU_DOC_TOOL: ToolDefinition = {
+  name: "read_feishu_doc",
+  description:
+    "Read a Feishu/Lark cloud document (/docx/...) or wiki page (/wiki/...) directly from a URL shared by the user. Supports reading a specific Markdown section or line range (up to 150 lines per call).",
+  parameters: {
+    type: "object",
+    properties: {
+      url: {
+        type: "string",
+        description:
+          "Full Feishu/Lark document or wiki URL (e.g. https://example.feishu.cn/docx/... or /wiki/...)",
+      },
+      section: {
+        type: "string",
+        description: "Optional Markdown heading title or breadcrumb to read that entire section",
+      },
+      startLine: { type: "number", description: "1-based start line (default 1)" },
+      endLine: { type: "number", description: "1-based inclusive end line (max 150 lines)" },
+    },
+    required: ["url"],
   },
 };
 
@@ -303,16 +377,51 @@ export function createBot(dependencies: BotDependencies): Bot {
   const getPrompts = () => settings.prompts ?? DEFAULT_PROMPTS;
   const getConversationSettings = () => settings.conversation ?? DEFAULT_CONVERSATION;
   let queueDepth = 0;
-  let queueTail: Promise<void> = Promise.resolve();
+  let queueRunning = false;
+  type QueuedTask = {
+    priority: "high" | "low";
+    work: () => Promise<void>;
+    resolve: () => void;
+    reject: (error: unknown) => void;
+  };
+  const pendingLlmTasks: QueuedTask[] = [];
+  let embedQueueTail: Promise<void> = Promise.resolve();
   let tickRunning = false;
   let lastTickAt: number | null = null;
   let botGroupsCache: { chatIds: string[]; fetchedAt: number } | null = null;
+  const cloudDocCache = new Map<string, { doc: FeishuCloudDoc; fetchedAt: number }>();
+
+  async function fetchCloudDocCached(rawUrl: string): Promise<FeishuCloudDoc> {
+    if (!feishu.readCloudDoc) {
+      throw new Error("Feishu cloud document reading is not configured.");
+    }
+    const cacheKey = rawUrl.trim();
+    const nowMs = clock.now().getTime();
+    const cached = cloudDocCache.get(cacheKey);
+    if (cached && nowMs - cached.fetchedAt < CLOUD_DOC_CACHE_TTL_MS) {
+      return cached.doc;
+    }
+    const doc = await feishu.readCloudDoc(cacheKey);
+    cloudDocCache.set(cacheKey, { doc, fetchedAt: nowMs });
+    if (doc.url && doc.url !== cacheKey) {
+      cloudDocCache.set(doc.url, { doc, fetchedAt: nowMs });
+    }
+    while (cloudDocCache.size > MAX_CLOUD_DOC_CACHE_ENTRIES) {
+      const oldestKey = cloudDocCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      cloudDocCache.delete(oldestKey);
+    }
+    return doc;
+  }
 
   const countRateLimitEvents = db.prepare<[string, number], { count: number }>(
     "SELECT COUNT(*) AS count FROM rate_limit_events WHERE open_id = ? AND created_at > ?",
   );
   const insertRateLimitEvent = db.prepare<[string, number]>(
     "INSERT INTO rate_limit_events (open_id, created_at) VALUES (?, ?)",
+  );
+  const pruneRateLimitEvents = db.prepare<[number]>(
+    "DELETE FROM rate_limit_events WHERE created_at <= ?",
   );
 
   const selectGroupCacheMeta = db.prepare<[string], { fetched_at: number }>(
@@ -390,9 +499,24 @@ export function createBot(dependencies: BotDependencies): Bot {
     [string],
     { summary: string | null; summary_until_message_id: number | null }
   >("SELECT summary, summary_until_message_id FROM conversations WHERE topic_id = ?");
-  const updateConversationSummary = db.prepare<[string, number, string]>(
+  const updateConversationSummary = db.prepare<[string | null, number | null, string]>(
     "UPDATE conversations SET summary = ?, summary_until_message_id = ? WHERE topic_id = ?",
   );
+  const deleteConversationMessagesByTopic = db.prepare<[string]>(
+    "DELETE FROM conversation_messages WHERE topic_id = ?",
+  );
+  const resetConversationState = db.prepare<[string]>(
+    `UPDATE conversations
+     SET summary = NULL,
+         summary_until_message_id = NULL,
+         last_extracted_at = NULL,
+         last_extracted_message_id = NULL
+     WHERE topic_id = ?`,
+  );
+  const clearConversationTx = db.transaction((topicId: string) => {
+    deleteConversationMessagesByTopic.run(topicId);
+    resetConversationState.run(topicId);
+  });
 
   const findExistingDocByName = db.prepare<[string, string, string], { id: number }>(
     "SELECT id FROM documents WHERE kind = ? AND uploader_open_id = ? AND name = ?",
@@ -437,8 +561,15 @@ export function createBot(dependencies: BotDependencies): Bot {
      WHERE j.status = 'pending'
      ORDER BY j.id ASC`,
   );
-  const selectAllRepoDocs = db.prepare<[], { id: number; file_path: string | null }>(
-    "SELECT id, file_path FROM documents WHERE kind = 'repository'",
+  const selectAllRepoDocs = db.prepare<
+    [],
+    { id: number; repo_name: string | null; file_path: string | null }
+  >("SELECT id, repo_name, file_path FROM documents WHERE kind = 'repository'");
+  const selectAllRepoSyncStates = db.prepare<[], { repo_name: string }>(
+    "SELECT repo_name FROM repo_sync_state",
+  );
+  const deleteRepoSyncState = db.prepare<[string]>(
+    "DELETE FROM repo_sync_state WHERE repo_name = ?",
   );
   const selectDocsMissingChunks = db.prepare<
     [],
@@ -516,6 +647,16 @@ export function createBot(dependencies: BotDependencies): Bot {
   const promoteDocumentById = db.prepare<[number, number]>(
     "UPDATE documents SET kind = 'promoted', updated_at = ? WHERE id = ? AND kind = 'supplementary'",
   );
+  const updateDocumentCardId = db.prepare<[string, number]>(
+    "UPDATE documents SET card_id = ? WHERE id = ?",
+  );
+  const insertEscalation = db.prepare<
+    [string, string, string, string | null, string, string | null, string, string, number]
+  >(
+    `INSERT INTO escalations
+     (topic_id, chat_id, chat_type, message_id, asker_open_id, asker_name, question, reason, status, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)`,
+  );
 
   type MemoryRow = { id: number; user_open_id: string; content: string };
   type ProposalRow = {
@@ -568,22 +709,37 @@ export function createBot(dependencies: BotDependencies): Bot {
   const expirePendingProposals = db.prepare<[number, number]>(
     "UPDATE memory_proposals SET status = 'expired', resolved_at = ? WHERE status = 'pending' AND expires_at <= ?",
   );
+  const selectPendingProposalsByUser = db.prepare<[string], { id: number; content: string }>(
+    "SELECT id, content FROM memory_proposals WHERE user_open_id = ? AND status = 'pending'",
+  );
   const selectConversationByTopic = db.prepare<
     [string],
-    { topic_id: string; chat_id: string; last_message_at: number }
-  >("SELECT topic_id, chat_id, last_message_at FROM conversations WHERE topic_id = ?");
+    {
+      topic_id: string;
+      chat_id: string;
+      last_message_at: number;
+      last_extracted_message_id: number | null;
+    }
+  >(
+    "SELECT topic_id, chat_id, last_message_at, last_extracted_message_id FROM conversations WHERE topic_id = ?",
+  );
   const selectIdleConversations = db.prepare<
     [number],
-    { topic_id: string; chat_id: string; last_message_at: number }
+    {
+      topic_id: string;
+      chat_id: string;
+      last_message_at: number;
+      last_extracted_message_id: number | null;
+    }
   >(
-    `SELECT topic_id, chat_id, last_message_at
+    `SELECT topic_id, chat_id, last_message_at, last_extracted_message_id
      FROM conversations
      WHERE last_message_at <= ?
        AND (last_extracted_at IS NULL OR last_extracted_at < last_message_at)
      ORDER BY last_message_at ASC`,
   );
-  const markConversationExtracted = db.prepare<[number, string]>(
-    "UPDATE conversations SET last_extracted_at = ? WHERE topic_id = ?",
+  const markConversationExtracted = db.prepare<[number, number | null, string]>(
+    "UPDATE conversations SET last_extracted_at = ?, last_extracted_message_id = COALESCE(?, last_extracted_message_id) WHERE topic_id = ?",
   );
   const listUserSupplementaryDocs = db.prepare<
     [string],
@@ -838,9 +994,29 @@ export function createBot(dependencies: BotDependencies): Bot {
   );
 
   function pruneIgnoredRepositoryDocs(): void {
+    const configured = new Set(getRepositories());
+    const removedRepos = new Set<string>();
     for (const row of selectAllRepoDocs.all()) {
+      if (row.repo_name && !configured.has(row.repo_name)) {
+        deleteDocumentById.run(row.id);
+        removedRepos.add(row.repo_name);
+        continue;
+      }
       if (row.file_path && !isRepositoryProseDoc(row.file_path)) {
         deleteDocumentById.run(row.id);
+      }
+    }
+    for (const row of selectAllRepoSyncStates.all()) {
+      if (!configured.has(row.repo_name)) {
+        deleteRepoSyncState.run(row.repo_name);
+        removedRepos.add(row.repo_name);
+      }
+    }
+    for (const removed of removedRepos) {
+      try {
+        repositorySync.removeClone?.(removed);
+      } catch (error) {
+        console.error(`failed to remove local clone for ${removed}`, error);
       }
     }
   }
@@ -860,27 +1036,57 @@ export function createBot(dependencies: BotDependencies): Bot {
     return true;
   }
 
+  function drainLlmQueue(): void {
+    if (queueRunning) {
+      return;
+    }
+    const nextIdx = pendingLlmTasks.findIndex((t) => t.priority === "high");
+    const task = nextIdx >= 0 ? pendingLlmTasks.splice(nextIdx, 1)[0] : pendingLlmTasks.shift();
+    if (!task) {
+      return;
+    }
+    queueRunning = true;
+    void (async () => {
+      try {
+        await task.work();
+        task.resolve();
+      } catch (error) {
+        task.reject(error);
+      } finally {
+        queueDepth -= 1;
+        queueRunning = false;
+        drainLlmQueue();
+      }
+    })();
+  }
+
   function enqueueLlmWork(
     work: () => Promise<void>,
     onQueued?: () => Promise<void>,
+    priority: "high" | "low" = "high",
   ): Promise<void> {
     const isBusy = queueDepth > 0;
     queueDepth += 1;
-
     const notifyPromise = isBusy && onQueued ? onQueued() : Promise.resolve();
-    const previous = queueTail;
-    const run = (async () => {
-      await notifyPromise;
-      await previous;
-      try {
-        await work();
-      } finally {
-        queueDepth -= 1;
-      }
-    })();
 
-    queueTail = run.catch(() => {});
-    return run;
+    return new Promise<void>((resolve, reject) => {
+      void notifyPromise
+        .catch(() => {})
+        .finally(() => {
+          pendingLlmTasks.push({ priority, work, resolve, reject });
+          drainLlmQueue();
+        });
+    });
+  }
+
+  function enqueueEmbedWork(work: () => Promise<void>): Promise<void> {
+    // When chat uses remote codebuddy-cli, local Ollama embeddings can run on a dedicated queue.
+    if (settings.chatProvider === "codebuddy-cli") {
+      const next = embedQueueTail.then(work);
+      embedQueueTail = next.catch(() => {});
+      return next;
+    }
+    return enqueueLlmWork(work, undefined, "low");
   }
 
   function recordMessage(
@@ -1020,9 +1226,31 @@ export function createBot(dependencies: BotDependencies): Bot {
 
   /** Failed repositories wait a full sync interval before retrying instead of failing every tick. */
   const repoFailedAt = new Map<string, number>();
+  let repoSyncInFlight: Promise<{
+    synced: string[];
+    errors: Error[];
+    failures: Array<{ repo: string; error: string }>;
+  }> | null = null;
 
-  /** Syncs each due repository independently; returns the failures instead of stopping at the first. */
-  async function syncRepositories(force = false): Promise<{
+  /** Syncs each due repository independently; serialized via single-flight so tick and API never race. */
+  function syncRepositories(force = false): Promise<{
+    synced: string[];
+    errors: Error[];
+    failures: Array<{ repo: string; error: string }>;
+  }> {
+    if (repoSyncInFlight) {
+      return repoSyncInFlight;
+    }
+    const task = runSyncRepositories(force).finally(() => {
+      if (repoSyncInFlight === task) {
+        repoSyncInFlight = null;
+      }
+    });
+    repoSyncInFlight = task;
+    return task;
+  }
+
+  async function runSyncRepositories(force = false): Promise<{
     synced: string[];
     errors: Error[];
     failures: Array<{ repo: string; error: string }>;
@@ -1045,8 +1273,9 @@ export function createBot(dependencies: BotDependencies): Bot {
         }
       }
       try {
-        const result = await repositorySync.sync(repo);
+        const result = await repositorySync.sync(repo, { deferMarkerCommit: true });
         applyRepositorySync(repo, result.branch, result.changedFiles, result.deletedFiles, nowMs);
+        result.commitSyncState?.();
         repoFailedAt.delete(repo);
         synced.push(repo);
       } catch (error) {
@@ -1062,13 +1291,13 @@ export function createBot(dependencies: BotDependencies): Bot {
     return { synced, errors, failures };
   }
 
-  /** Embeds through the global LLM queue in small batches so indexing never competes with chat for the GPU. */
+  /** Embeds through the embed/low-priority queue in small batches so indexing never starves interactive chat. */
   async function embedInBatches(texts: string[]): Promise<number[][]> {
     const result: number[][] = [];
     for (let start = 0; start < texts.length; start += EMBED_BATCH_SIZE) {
       const batch = texts.slice(start, start + EMBED_BATCH_SIZE);
       let vectors: number[][] = [];
-      await enqueueLlmWork(async () => {
+      await enqueueEmbedWork(async () => {
         vectors = await llm.embed(batch);
       });
       if (vectors.length !== batch.length) {
@@ -1094,7 +1323,30 @@ export function createBot(dependencies: BotDependencies): Bot {
     }
   }
 
-  async function processIndexJobs(): Promise<void> {
+  let indexJobsInFlight: Promise<void> | null = null;
+  let indexJobsRerunRequested = false;
+
+  /** Serialized single-flight index processor so tick and API triggers never double-embed or double-notify. */
+  function processIndexJobs(): Promise<void> {
+    if (indexJobsInFlight) {
+      indexJobsRerunRequested = true;
+      return indexJobsInFlight;
+    }
+    const task = (async () => {
+      do {
+        indexJobsRerunRequested = false;
+        await runProcessIndexJobsPass();
+      } while (indexJobsRerunRequested);
+    })().finally(() => {
+      if (indexJobsInFlight === task) {
+        indexJobsInFlight = null;
+      }
+    });
+    indexJobsInFlight = task;
+    return task;
+  }
+
+  async function runProcessIndexJobsPass(): Promise<void> {
     // Always ensure lexical FTS5 chunks exist even when Ollama embeddings are offline.
     backfillLexicalChunks();
     const jobs = selectPendingJobs.all();
@@ -1256,6 +1508,205 @@ export function createBot(dependencies: BotDependencies): Bot {
 
     for (const p of created) {
       updateProposalCardId.run(cardId, p.id);
+    }
+  }
+
+  function normalizeFactForDedup(text: string): string {
+    return text.trim().toLowerCase().replace(/\s+/g, " ");
+  }
+
+  function hasDuplicateMemoryOrProposal(userOpenId: string, fact: string): boolean {
+    const normalized = normalizeFactForDedup(fact);
+    if (!normalized) {
+      return true;
+    }
+    for (const mem of selectMemoriesByUser.all(userOpenId)) {
+      if (normalizeFactForDedup(mem.content) === normalized) {
+        return true;
+      }
+    }
+    for (const prop of selectPendingProposalsByUser.all(userOpenId)) {
+      if (normalizeFactForDedup(prop.content) === normalized) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function handleHelpCommand(message: InboundMessage, topicId: string): Promise<void> {
+    const isOwner = message.sender.openId === settings.ownerOpenId;
+    const lines = [
+      "**可用指令 / Available Commands**",
+      "- `/help` — 查看指令说明",
+      "- `/remember <事实>` — 提交一条公开记忆提议（需 Owner 审批）",
+      isOwner
+        ? "- `/memories [open_id|all]` — 查看所有或指定用户的已生效记忆"
+        : "- `/memories` — 查看与你相关的已生效记忆",
+      "- `/forget <id>` — 删除指定编号的记忆",
+      isOwner
+        ? "- `/docs` / `/docs delete <文件名>` — 查看或删除 Owner 知识库文档"
+        : "- `/docs` / `/docs delete <文件名>` — 私聊中管理你上传的辅助文档",
+      "- `/import <飞书文档链接>` — 将飞书 `/docx/` 或 `/wiki/` 文档导入知识库（支持重复导入刷新）",
+      "- `/clear` — 清空当前话题的历史上下文与摘要，重新开始对话",
+      "",
+      "直接发送文件（Markdown / TXT / PDF / 代码）或飞书文档链接即可阅读/检索。",
+    ];
+    await feishu.replyInTopic({
+      chatId: message.chatId,
+      topicId,
+      text: lines.join("\n"),
+      format: "markdown",
+    });
+  }
+
+  function extractUrlFromCommandArgs(argsText: string): string | null {
+    const match = /https?:\/\/[^\s)<>\]"']+/.exec(argsText);
+    return match?.[0] ?? null;
+  }
+
+  function toImportedDocFileName(title: string, fallbackToken: string): string {
+    const base = (title.trim() || fallbackToken)
+      .replace(/[/\\:*?"<>|\r\n]+/g, "_")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 100);
+    const safe = base || fallbackToken;
+    return safe.toLowerCase().endsWith(".md") ? safe : `${safe}.md`;
+  }
+
+  async function importFeishuDoc(input: {
+    url: string;
+    uploaderOpenId: string;
+    uploaderName: string | null;
+    notifyChatId: string | null;
+    notifyTopicId: string | null;
+    triggerBackgroundIndex?: boolean;
+  }): Promise<ImportedFeishuDocResult> {
+    if (!feishu.readCloudDoc) {
+      throw new Error("Feishu cloud document reading is not configured.");
+    }
+    const doc = await feishu.readCloudDoc(input.url);
+    const nowMs = clock.now().getTime();
+    cloudDocCache.set(input.url.trim(), { doc, fetchedAt: nowMs });
+    if (doc.url) {
+      cloudDocCache.set(doc.url, { doc, fetchedAt: nowMs });
+    }
+
+    const body = doc.content.trim();
+    if (!body) {
+      throw new Error(`Feishu document "${doc.title}" has no readable text content.`);
+    }
+    const fullContent = `> Source: ${doc.url}\n\n${body}`;
+    if (!isIndexableTextContent(fullContent)) {
+      throw new Error(
+        `Feishu document "${doc.title}" exceeds the 512KB indexable text limit or contains unsupported content.`,
+      );
+    }
+
+    const fileName = toImportedDocFileName(doc.title, doc.token);
+    const isOwner = input.uploaderOpenId === settings.ownerOpenId;
+    const kind: "owner" | "supplementary" = isOwner ? "owner" : "supplementary";
+    const docId = upsertAndEnqueueDocument(
+      kind,
+      fileName,
+      input.uploaderOpenId,
+      fullContent,
+      nowMs,
+      input.notifyChatId,
+      input.notifyTopicId,
+    );
+
+    if (!isOwner) {
+      const uploaderLabel = input.uploaderName
+        ? `${input.uploaderName} (${input.uploaderOpenId})`
+        : input.uploaderOpenId;
+      const cardId = await feishu.sendCard({
+        openId: settings.ownerOpenId,
+        title: "Promote Supplementary Document?",
+        body: `${uploaderLabel} imported Feishu document "${doc.title}" (${doc.url}).`,
+        items: [
+          {
+            id: String(docId),
+            text: fileName,
+            actions: [
+              {
+                label: "Promote to Knowledge Base",
+                action: "promote_document",
+                payload: { documentId: docId },
+              },
+              {
+                label: "Keep supplementary",
+                action: "keep_supplementary",
+                payload: { documentId: docId },
+              },
+            ],
+          },
+        ],
+      });
+      updateDocumentCardId.run(cardId, docId);
+    }
+
+    if (input.triggerBackgroundIndex) {
+      void processIndexJobs().catch((error) => {
+        console.error("background index after Feishu doc import failed", error);
+      });
+    }
+
+    return {
+      documentId: docId,
+      name: fileName,
+      title: doc.title,
+      url: doc.url,
+      kind,
+    };
+  }
+
+  async function handleClearCommand(message: InboundMessage, topicId: string): Promise<void> {
+    clearConversationTx(topicId);
+    await feishu.replyInTopic({
+      chatId: message.chatId,
+      topicId,
+      text: "已清空当前话题的对话上下文与摘要，可以重新开始对话。",
+    });
+  }
+
+  async function handleImportCommand(message: InboundMessage, topicId: string): Promise<void> {
+    const argsText = message.text.trim().slice("/import".length).trim();
+    const url = extractUrlFromCommandArgs(argsText);
+    if (!url) {
+      await feishu.replyInTopic({
+        chatId: message.chatId,
+        topicId,
+        text: "Usage: /import <Feishu /docx/ or /wiki/ URL>",
+      });
+      return;
+    }
+
+    try {
+      const imported = await importFeishuDoc({
+        url,
+        uploaderOpenId: message.sender.openId,
+        uploaderName: message.sender.name,
+        notifyChatId: message.chatId,
+        notifyTopicId: topicId,
+        triggerBackgroundIndex: true,
+      });
+      const scopeNote =
+        imported.kind === "owner"
+          ? "已收录至公共知识库"
+          : "已收录为你的辅助文档，并已通知 Owner 审批是否提升至公共知识库";
+      await feishu.replyInTopic({
+        chatId: message.chatId,
+        topicId,
+        text: `已导入飞书文档 **${imported.title}**（保存为 \`${imported.name}\`），${scopeNote}。词法检索已立即可用，后台正在建立向量索引。`,
+        format: "markdown",
+      });
+    } catch (error) {
+      await feishu.replyInTopic({
+        chatId: message.chatId,
+        topicId,
+        text: `导入飞书文档失败：${error instanceof Error ? error.message : String(error)}`,
+      });
     }
   }
 
@@ -1455,7 +1906,7 @@ export function createBot(dependencies: BotDependencies): Bot {
       const uploaderLabel = event.sender.name
         ? `${event.sender.name} (${event.sender.openId})`
         : event.sender.openId;
-      await feishu.sendCard({
+      const cardId = await feishu.sendCard({
         openId: settings.ownerOpenId,
         title: "Promote Supplementary Document?",
         body: `${uploaderLabel} uploaded "${event.fileName}".`,
@@ -1478,6 +1929,7 @@ export function createBot(dependencies: BotDependencies): Bot {
           },
         ],
       });
+      updateDocumentCardId.run(cardId, docId);
     }
   }
 
@@ -1596,6 +2048,23 @@ export function createBot(dependencies: BotDependencies): Bot {
     }
 
     const trimmed = message.text.trim();
+    if (trimmed === "/help" || trimmed.startsWith("/help ")) {
+      await handleHelpCommand(message, topicId);
+      return;
+    }
+    if (
+      trimmed === "/clear" ||
+      trimmed.startsWith("/clear ") ||
+      trimmed === "/reset" ||
+      trimmed.startsWith("/reset ")
+    ) {
+      await handleClearCommand(message, topicId);
+      return;
+    }
+    if (trimmed === "/import" || trimmed.startsWith("/import ")) {
+      await handleImportCommand(message, topicId);
+      return;
+    }
     if (trimmed === "/docs" || trimmed.startsWith("/docs ")) {
       await handleDocsCommand(message, topicId);
       return;
@@ -1637,8 +2106,69 @@ export function createBot(dependencies: BotDependencies): Bot {
       senderName: message.sender.name,
     });
 
+    const supportsInPlaceCard =
+      typeof feishu.sendMarkdownCardReply === "function" &&
+      typeof feishu.updateMarkdownCard === "function";
+    let thinkingCardId: string | null = null;
+    if (supportsInPlaceCard) {
+      try {
+        thinkingCardId =
+          (await feishu.sendMarkdownCardReply?.({
+            chatId: message.chatId,
+            topicId,
+            text: queueDepth > 0 ? "⏳ 排队等待处理中..." : "⏳ 正在思考...",
+          })) ?? null;
+      } catch (error) {
+        console.error("failed to send thinking card", error);
+        thinkingCardId = null;
+      }
+    }
+
+    const updateProgress = async (statusText: string): Promise<void> => {
+      if (!thinkingCardId || !feishu.updateMarkdownCard) {
+        return;
+      }
+      try {
+        await feishu.updateMarkdownCard(thinkingCardId, statusText);
+      } catch {
+        // Non-fatal progress update error.
+      }
+    };
+
+    const deliverFinalReply = async (text: string, format: "text" | "markdown" = "markdown") => {
+      if (thinkingCardId && feishu.updateMarkdownCard) {
+        const chunks = format === "markdown" ? splitMarkdownForCards(text) : [text];
+        try {
+          await feishu.updateMarkdownCard(thinkingCardId, chunks[0] ?? text);
+          for (let i = 1; i < chunks.length; i += 1) {
+            const chunk = chunks[i];
+            if (chunk) {
+              await feishu.replyInTopic({
+                chatId: message.chatId,
+                topicId,
+                text: chunk,
+                format,
+              });
+            }
+          }
+          return;
+        } catch (error) {
+          console.error("failed to patch thinking card, falling back to new reply", error);
+        }
+      }
+      await feishu.replyInTopic({
+        chatId: message.chatId,
+        topicId,
+        text,
+        format,
+      });
+    };
+
     await enqueueLlmWork(
       async () => {
+        if (thinkingCardId) {
+          await updateProgress("⏳ 正在分析问题...");
+        }
         const { summary, summaryUntilId } = await compactConversationIfNeeded(topicId);
         const messages: ChatMessage[] = [
           { role: "system", content: buildSystemPrompt(message.sender.openId, summary) },
@@ -1651,6 +2181,9 @@ export function createBot(dependencies: BotDependencies): Bot {
           PROPOSE_MEMORY_TOOL,
           ESCALATE_TOOL,
         ];
+        if (feishu.readCloudDoc) {
+          tools.push(READ_FEISHU_DOC_TOOL);
+        }
         if (getRepositories().length > 0) {
           if (repositorySync.listFiles) {
             tools.push(LIST_REPO_FILES_TOOL);
@@ -1686,383 +2219,509 @@ export function createBot(dependencies: BotDependencies): Bot {
             });
 
             for (const call of response.toolCalls) {
-              if (call.name === "search_knowledge_base") {
-                const query = typeof call.arguments.query === "string" ? call.arguments.query : "";
-                const includeSupplementary =
-                  message.chatType === "private" && message.sender.openId !== settings.ownerOpenId;
+              try {
+                if (call.name === "search_knowledge_base") {
+                  await updateProgress("🔍 正在检索知识库...");
+                  const query =
+                    typeof call.arguments.query === "string" ? call.arguments.query : "";
+                  const includeSupplementary =
+                    message.chatType === "private" &&
+                    message.sender.openId !== settings.ownerOpenId;
 
-                let vectorHits: VectorHitRow[] = [];
-                let embedUnavailable = false;
-                try {
-                  const [queryEmbedding] = await llm.embed([query]);
-                  if (queryEmbedding) {
-                    const serialized = serializeEmbedding(queryEmbedding);
-                    vectorHits = includeSupplementary
-                      ? searchKbVectorWithSupplementaryChunks.all(serialized, message.sender.openId)
-                      : searchKbVectorChunks.all(serialized);
-                  }
-                } catch {
-                  embedUnavailable = true;
-                }
-
-                let ftsHits: FtsHitRow[] = [];
-                const ftsQuery = buildFtsQuery(query);
-                if (ftsQuery) {
+                  let vectorHits: VectorHitRow[] = [];
+                  let embedUnavailable = false;
                   try {
-                    ftsHits = includeSupplementary
-                      ? searchKbFtsWithSupplementaryChunks.all(ftsQuery, message.sender.openId)
-                      : searchKbFtsChunks.all(ftsQuery);
+                    const [queryEmbedding] = await llm.embed([query]);
+                    if (queryEmbedding) {
+                      const serialized = serializeEmbedding(queryEmbedding);
+                      vectorHits = includeSupplementary
+                        ? searchKbVectorWithSupplementaryChunks.all(
+                            serialized,
+                            message.sender.openId,
+                          )
+                        : searchKbVectorChunks.all(serialized);
+                    }
                   } catch {
-                    // Never fail search if FTS query parsing hits an unexpected edge case.
+                    embedUnavailable = true;
                   }
-                }
 
-                const candidates = rankCandidatesRrf(vectorHits, ftsHits);
-                const reranked = await applyReranker(query, candidates, reranker);
-                const hits = diversifyAndMergeHits(reranked);
-                const formattedHits = hits.map((hit) => {
-                  const source = formatCitation(hit);
-                  citedSources.add(source);
-                  const sectionHeader = hit.section_path ? ` | Section: ${hit.section_path}` : "";
-                  return `[Source: ${source}${sectionHeader}]\n${hit.content}`;
-                });
-                messages.push({
-                  role: "tool",
-                  toolCallId: call.id,
-                  name: call.name,
-                  content:
-                    formattedHits.length > 0
-                      ? formattedHits.join("\n\n")
-                      : embedUnavailable
-                        ? "Knowledge Base search is currently unavailable because the embedding service is offline."
-                        : "No relevant documents found in the Knowledge Base.",
-                });
-              } else if (call.name === "list_documents") {
-                const includeSupplementary =
-                  message.chatType === "private" && message.sender.openId !== settings.ownerOpenId;
-                const kindFilter =
-                  typeof call.arguments.kind === "string"
-                    ? call.arguments.kind.trim().toLowerCase()
-                    : "";
-                const queryFilter =
-                  typeof call.arguments.query === "string"
-                    ? call.arguments.query.trim().toLowerCase()
-                    : "";
-                const visible = includeSupplementary
-                  ? selectVisibleDocsWithSupplementary.all(message.sender.openId)
-                  : selectVisiblePublicDocs.all();
-                const filtered = visible.filter((doc) => {
-                  if (kindFilter && doc.kind !== kindFilter) {
-                    return false;
-                  }
-                  if (queryFilter && !doc.name.toLowerCase().includes(queryFilter)) {
-                    return false;
-                  }
-                  return true;
-                });
-                const linesOut = filtered.slice(0, 60).map((doc) => {
-                  const totalLines = doc.content.replace(/\r\n/g, "\n").split("\n").length;
-                  const headings = extractMarkdownHeadings(doc.content)
-                    .filter((h) => h.level <= 3)
-                    .slice(0, 8)
-                    .map((h) => `${h.title} (L${h.startLine}-L${h.endLine})`);
-                  const toc = headings.length > 0 ? ` — Sections: ${headings.join(" | ")}` : "";
-                  return `- #${doc.id} [${doc.kind}] ${doc.name} (${totalLines} lines)${toc}`;
-                });
-                const suffix =
-                  filtered.length > 60 ? `\n...(showing 60 of ${filtered.length} documents)` : "";
-                messages.push({
-                  role: "tool",
-                  toolCallId: call.id,
-                  name: call.name,
-                  content:
-                    linesOut.length > 0
-                      ? `${linesOut.join("\n")}${suffix}`
-                      : "No matching documents found in the Knowledge Base.",
-                });
-              } else if (call.name === "read_document") {
-                const includeSupplementary =
-                  message.chatType === "private" && message.sender.openId !== settings.ownerOpenId;
-                const visible = includeSupplementary
-                  ? selectVisibleDocsWithSupplementary.all(message.sender.openId)
-                  : selectVisiblePublicDocs.all();
-
-                const docIdArg =
-                  typeof call.arguments.documentId === "number" ? call.arguments.documentId : null;
-                const nameArg =
-                  typeof call.arguments.name === "string" ? call.arguments.name.trim() : "";
-                const sectionArg =
-                  typeof call.arguments.section === "string" ? call.arguments.section.trim() : "";
-                const startLineArg =
-                  typeof call.arguments.startLine === "number"
-                    ? call.arguments.startLine
-                    : undefined;
-                const endLineArg =
-                  typeof call.arguments.endLine === "number" ? call.arguments.endLine : undefined;
-
-                let targetDoc: NavDocRow | undefined;
-                if (docIdArg !== null) {
-                  targetDoc = visible.find((d) => d.id === docIdArg);
-                } else if (nameArg) {
-                  const lower = nameArg.toLowerCase();
-                  targetDoc =
-                    visible.find((d) => d.name.toLowerCase() === lower) ??
-                    visible.find((d) => d.file_path?.toLowerCase() === lower) ??
-                    visible.find((d) => d.name.toLowerCase().endsWith(`/${lower}`)) ??
-                    visible.find((d) => d.name.toLowerCase().includes(lower));
-                }
-
-                let toolOutput: string;
-                if (!targetDoc) {
-                  toolOutput =
-                    "Document not found or not accessible. Call list_documents to see available document IDs and names.";
-                } else {
-                  const docLines = targetDoc.content.replace(/\r\n/g, "\n").split("\n");
-                  const totalLines = docLines.length;
-                  let startLine = Math.max(1, Math.min(Math.floor(startLineArg ?? 1), totalLines));
-                  let endLine =
-                    endLineArg !== undefined
-                      ? Math.floor(endLineArg)
-                      : Math.min(totalLines, startLine + 149);
-                  let sectionLabel = "";
-
-                  if (sectionArg) {
-                    const heading = findMarkdownSectionRange(targetDoc.content, sectionArg);
-                    if (heading) {
-                      startLine = heading.startLine;
-                      endLine = Math.min(heading.endLine, startLine + 149);
-                      sectionLabel = ` | Section: ${heading.breadcrumb}`;
+                  let ftsHits: FtsHitRow[] = [];
+                  const ftsQuery = buildFtsQuery(query);
+                  if (ftsQuery) {
+                    try {
+                      ftsHits = includeSupplementary
+                        ? searchKbFtsWithSupplementaryChunks.all(ftsQuery, message.sender.openId)
+                        : searchKbFtsChunks.all(ftsQuery);
+                    } catch {
+                      // Never fail search if FTS query parsing hits an unexpected edge case.
                     }
                   }
-                  endLine = Math.max(startLine, Math.min(endLine, startLine + 149, totalLines));
 
-                  const numbered = docLines
-                    .slice(startLine - 1, endLine)
-                    .map((line, idx) => `${startLine + idx} | ${line}`)
-                    .join("\n");
-                  const source =
-                    targetDoc.kind === "repository" && targetDoc.repo_name && targetDoc.file_path
-                      ? `https://github.com/${targetDoc.repo_name}/blob/${targetDoc.repo_branch ?? "main"}/${targetDoc.file_path}#L${startLine}-L${endLine}`
-                      : targetDoc.name;
-                  citedSources.add(source);
-                  toolOutput = `[Source: ${source}${sectionLabel} (lines ${startLine}-${endLine} of ${totalLines})]\n${numbered}`;
-                }
-                messages.push({
-                  role: "tool",
-                  toolCallId: call.id,
-                  name: call.name,
-                  content: toolOutput,
-                });
-              } else if (call.name === "list_repo_files") {
-                const repos = getRepositories();
-                const requestedRepo =
-                  typeof call.arguments.repo === "string" ? call.arguments.repo.trim() : "";
-                const pathPrefix =
-                  typeof call.arguments.pathPrefix === "string"
-                    ? call.arguments.pathPrefix.trim()
-                    : undefined;
-                const targets = requestedRepo
-                  ? repos.includes(requestedRepo)
-                    ? [requestedRepo]
-                    : []
-                  : repos;
-                let toolOutput: string;
-                if (!repositorySync.listFiles) {
-                  toolOutput = "Repository file listing is not supported.";
-                } else if (targets.length === 0) {
-                  toolOutput = requestedRepo
-                    ? `Unknown repository "${requestedRepo}". Configured: ${repos.join(", ")}`
-                    : "No repositories are configured.";
-                } else {
-                  const sections: string[] = [];
-                  for (const repo of targets) {
-                    try {
-                      const res = await repositorySync.listFiles(repo, pathPrefix);
-                      const note = res.truncated
-                        ? "\n...(truncated; specify pathPrefix to narrow)"
-                        : "";
-                      sections.push(
-                        res.files.length > 0
-                          ? `[${repo} (${res.branch})]\n${res.files.join("\n")}${note}`
-                          : `[${repo} (${res.branch})]\n(no matching files)`,
+                  const candidates = rankCandidatesRrf(vectorHits, ftsHits);
+                  const reranked = await applyReranker(query, candidates, reranker);
+                  const hits = diversifyAndMergeHits(reranked);
+                  const formattedHits = hits.map((hit) => {
+                    const source = formatCitation(hit);
+                    citedSources.add(source);
+                    const sectionHeader = hit.section_path ? ` | Section: ${hit.section_path}` : "";
+                    return `[Source: ${source}${sectionHeader}]\n${hit.content}`;
+                  });
+                  messages.push({
+                    role: "tool",
+                    toolCallId: call.id,
+                    name: call.name,
+                    content:
+                      formattedHits.length > 0
+                        ? formattedHits.join("\n\n")
+                        : embedUnavailable
+                          ? "Knowledge Base search is currently unavailable because the embedding service is offline."
+                          : "No relevant documents found in the Knowledge Base.",
+                  });
+                } else if (call.name === "list_documents") {
+                  const includeSupplementary =
+                    message.chatType === "private" &&
+                    message.sender.openId !== settings.ownerOpenId;
+                  const kindFilter =
+                    typeof call.arguments.kind === "string"
+                      ? call.arguments.kind.trim().toLowerCase()
+                      : "";
+                  const queryFilter =
+                    typeof call.arguments.query === "string"
+                      ? call.arguments.query.trim().toLowerCase()
+                      : "";
+                  const visible = includeSupplementary
+                    ? selectVisibleDocsWithSupplementary.all(message.sender.openId)
+                    : selectVisiblePublicDocs.all();
+                  const filtered = visible.filter((doc) => {
+                    if (kindFilter && doc.kind !== kindFilter) {
+                      return false;
+                    }
+                    if (queryFilter && !doc.name.toLowerCase().includes(queryFilter)) {
+                      return false;
+                    }
+                    return true;
+                  });
+                  const linesOut = filtered.slice(0, 60).map((doc) => {
+                    const totalLines = doc.content.replace(/\r\n/g, "\n").split("\n").length;
+                    const headings = extractMarkdownHeadings(doc.content)
+                      .filter((h) => h.level <= 3)
+                      .slice(0, 8)
+                      .map((h) => `${h.title} (L${h.startLine}-L${h.endLine})`);
+                    const toc = headings.length > 0 ? ` — Sections: ${headings.join(" | ")}` : "";
+                    return `- #${doc.id} [${doc.kind}] ${doc.name} (${totalLines} lines)${toc}`;
+                  });
+                  const suffix =
+                    filtered.length > 60 ? `\n...(showing 60 of ${filtered.length} documents)` : "";
+                  messages.push({
+                    role: "tool",
+                    toolCallId: call.id,
+                    name: call.name,
+                    content:
+                      linesOut.length > 0
+                        ? `${linesOut.join("\n")}${suffix}`
+                        : "No matching documents found in the Knowledge Base.",
+                  });
+                } else if (call.name === "read_document") {
+                  const includeSupplementary =
+                    message.chatType === "private" &&
+                    message.sender.openId !== settings.ownerOpenId;
+                  const visible = includeSupplementary
+                    ? selectVisibleDocsWithSupplementary.all(message.sender.openId)
+                    : selectVisiblePublicDocs.all();
+
+                  const docIdArg =
+                    typeof call.arguments.documentId === "number"
+                      ? call.arguments.documentId
+                      : null;
+                  const nameArg =
+                    typeof call.arguments.name === "string" ? call.arguments.name.trim() : "";
+                  const sectionArg =
+                    typeof call.arguments.section === "string" ? call.arguments.section.trim() : "";
+                  const startLineArg =
+                    typeof call.arguments.startLine === "number"
+                      ? call.arguments.startLine
+                      : undefined;
+                  const endLineArg =
+                    typeof call.arguments.endLine === "number" ? call.arguments.endLine : undefined;
+
+                  let targetDoc: NavDocRow | undefined;
+                  if (docIdArg !== null) {
+                    targetDoc = visible.find((d) => d.id === docIdArg);
+                  } else if (nameArg) {
+                    const lower = nameArg.toLowerCase();
+                    targetDoc =
+                      visible.find((d) => d.name.toLowerCase() === lower) ??
+                      visible.find((d) => d.file_path?.toLowerCase() === lower) ??
+                      visible.find((d) => d.name.toLowerCase().endsWith(`/${lower}`)) ??
+                      visible.find((d) => d.name.toLowerCase().includes(lower));
+                  }
+
+                  let toolOutput: string;
+                  if (!targetDoc) {
+                    toolOutput =
+                      "Document not found or not accessible. Call list_documents to see available document IDs and names.";
+                  } else {
+                    const docLines = targetDoc.content.replace(/\r\n/g, "\n").split("\n");
+                    const totalLines = docLines.length;
+                    let startLine = Math.max(
+                      1,
+                      Math.min(Math.floor(startLineArg ?? 1), totalLines),
+                    );
+                    let endLine =
+                      endLineArg !== undefined
+                        ? Math.floor(endLineArg)
+                        : Math.min(totalLines, startLine + 149);
+                    let sectionLabel = "";
+
+                    let sectionMissingNote = "";
+                    if (sectionArg) {
+                      const heading = findMarkdownSectionRange(targetDoc.content, sectionArg);
+                      if (heading) {
+                        startLine = heading.startLine;
+                        endLine = Math.min(heading.endLine, startLine + 149);
+                        sectionLabel = ` | Section: ${heading.breadcrumb}`;
+                      } else {
+                        const available = extractMarkdownHeadings(targetDoc.content)
+                          .slice(0, 12)
+                          .map((h) => h.title);
+                        sectionMissingNote =
+                          available.length > 0
+                            ? `Note: Section "${sectionArg}" not found; showing lines ${startLine}-${Math.min(endLine, startLine + 149, totalLines)}. Available headings: ${available.join(" | ")}\n`
+                            : `Note: Section "${sectionArg}" not found in this document; showing lines ${startLine}-${Math.min(endLine, startLine + 149, totalLines)}.\n`;
+                      }
+                    }
+                    endLine = Math.max(startLine, Math.min(endLine, startLine + 149, totalLines));
+
+                    const numbered = docLines
+                      .slice(startLine - 1, endLine)
+                      .map((line, idx) => `${startLine + idx} | ${line}`)
+                      .join("\n");
+                    const source =
+                      targetDoc.kind === "repository" && targetDoc.repo_name && targetDoc.file_path
+                        ? `https://github.com/${targetDoc.repo_name}/blob/${targetDoc.repo_branch ?? "main"}/${targetDoc.file_path}#L${startLine}-L${endLine}`
+                        : targetDoc.name;
+                    citedSources.add(source);
+                    toolOutput = `${sectionMissingNote}[Source: ${source}${sectionLabel} (lines ${startLine}-${endLine} of ${totalLines})]\n${numbered}`;
+                  }
+                  messages.push({
+                    role: "tool",
+                    toolCallId: call.id,
+                    name: call.name,
+                    content: toolOutput,
+                  });
+                } else if (call.name === "read_feishu_doc") {
+                  await updateProgress("📄 正在读取飞书文档...");
+                  const urlArg =
+                    typeof call.arguments.url === "string" ? call.arguments.url.trim() : "";
+                  const sectionArg =
+                    typeof call.arguments.section === "string" ? call.arguments.section.trim() : "";
+                  const startLineArg =
+                    typeof call.arguments.startLine === "number"
+                      ? call.arguments.startLine
+                      : undefined;
+                  const endLineArg =
+                    typeof call.arguments.endLine === "number" ? call.arguments.endLine : undefined;
+
+                  let toolOutput: string;
+                  if (!urlArg) {
+                    toolOutput = "Feishu document URL is required.";
+                  } else {
+                    const doc = await fetchCloudDocCached(urlArg);
+                    if (!doc.content.trim()) {
+                      toolOutput = `[Feishu Document: ${doc.title} (${doc.url})]\n(This document is empty.)`;
+                    } else {
+                      const docLines = doc.content.replace(/\r\n/g, "\n").split("\n");
+                      const totalLines = docLines.length;
+                      let startLine = Math.max(
+                        1,
+                        Math.min(Math.floor(startLineArg ?? 1), totalLines),
                       );
-                    } catch (error) {
-                      sections.push(
-                        `[${repo}] Error: ${error instanceof Error ? error.message : String(error)}`,
-                      );
+                      let endLine =
+                        endLineArg !== undefined
+                          ? Math.floor(endLineArg)
+                          : Math.min(totalLines, startLine + 149);
+                      let sectionLabel = "";
+                      let sectionMissingNote = "";
+
+                      if (sectionArg) {
+                        const heading = findMarkdownSectionRange(doc.content, sectionArg);
+                        if (heading) {
+                          startLine = heading.startLine;
+                          endLine = Math.min(heading.endLine, startLine + 149);
+                          sectionLabel = ` | Section: ${heading.breadcrumb}`;
+                        } else {
+                          const available = extractMarkdownHeadings(doc.content)
+                            .slice(0, 12)
+                            .map((h) => h.title);
+                          sectionMissingNote =
+                            available.length > 0
+                              ? `Note: Section "${sectionArg}" not found; showing lines ${startLine}-${Math.min(endLine, startLine + 149, totalLines)}. Available headings: ${available.join(" | ")}\n`
+                              : `Note: Section "${sectionArg}" not found; showing lines ${startLine}-${Math.min(endLine, startLine + 149, totalLines)}.\n`;
+                        }
+                      }
+                      endLine = Math.max(startLine, Math.min(endLine, startLine + 149, totalLines));
+
+                      let outlineNote = "";
+                      if (!sectionArg && startLine === 1 && totalLines > endLine) {
+                        const headings = extractMarkdownHeadings(doc.content)
+                          .filter((h) => h.level <= 3)
+                          .slice(0, 15)
+                          .map((h) => `${h.title} (L${h.startLine}-L${h.endLine})`);
+                        if (headings.length > 0) {
+                          outlineNote = `Document Outline: ${headings.join(" | ")}\n`;
+                        }
+                      }
+
+                      const numbered = docLines
+                        .slice(startLine - 1, endLine)
+                        .map((line, idx) => `${startLine + idx} | ${line}`)
+                        .join("\n");
+                      citedSources.add(doc.url);
+                      toolOutput = `${sectionMissingNote}${outlineNote}[Source: ${doc.title} (${doc.url})${sectionLabel} (lines ${startLine}-${endLine} of ${totalLines})]\n${numbered}`;
                     }
                   }
-                  toolOutput = sections.join("\n\n");
-                }
-                messages.push({
-                  role: "tool",
-                  toolCallId: call.id,
-                  name: call.name,
-                  content: toolOutput,
-                });
-              } else if (call.name === "grep_code") {
-                const repos = getRepositories();
-                const query =
-                  typeof call.arguments.query === "string" ? call.arguments.query.trim() : "";
-                const requestedRepo =
-                  typeof call.arguments.repo === "string" ? call.arguments.repo.trim() : "";
-                const pathPrefix =
-                  typeof call.arguments.pathPrefix === "string"
-                    ? call.arguments.pathPrefix.trim()
-                    : undefined;
-                const isRegex = call.arguments.isRegex === true;
-                const targets = requestedRepo
-                  ? repos.includes(requestedRepo)
-                    ? [requestedRepo]
-                    : []
-                  : repos;
-                let toolOutput: string;
-                if (!repositorySync.grep) {
-                  toolOutput = "Code grep is not supported.";
-                } else if (!query) {
-                  toolOutput = "Query must not be empty.";
-                } else if (targets.length === 0) {
-                  toolOutput = requestedRepo
-                    ? `Unknown repository "${requestedRepo}". Configured: ${repos.join(", ")}`
-                    : "No repositories are configured.";
-                } else {
-                  const linesOut: string[] = [];
-                  let anyTruncated = false;
-                  for (const repo of targets) {
-                    try {
-                      const res = await repositorySync.grep(repo, query, {
-                        ...(pathPrefix ? { pathPrefix } : {}),
-                        isRegex,
-                      });
-                      if (res.truncated) {
-                        anyTruncated = true;
-                      }
-                      for (const m of res.matches) {
-                        const url = `https://github.com/${m.repository}/blob/${m.branch}/${m.path}#L${m.line}`;
-                        linesOut.push(`${m.repository}/${m.path}:${m.line}: ${m.text} (${url})`);
-                      }
-                      for (const m of res.matches.slice(0, 5)) {
-                        citedSources.add(
-                          `https://github.com/${m.repository}/blob/${m.branch}/${m.path}#L${m.line}`,
+                  messages.push({
+                    role: "tool",
+                    toolCallId: call.id,
+                    name: call.name,
+                    content: toolOutput,
+                  });
+                } else if (call.name === "list_repo_files") {
+                  const repos = getRepositories();
+                  const requestedRepo =
+                    typeof call.arguments.repo === "string" ? call.arguments.repo.trim() : "";
+                  const pathPrefix =
+                    typeof call.arguments.pathPrefix === "string"
+                      ? call.arguments.pathPrefix.trim()
+                      : undefined;
+                  const targets = requestedRepo
+                    ? repos.includes(requestedRepo)
+                      ? [requestedRepo]
+                      : []
+                    : repos;
+                  let toolOutput: string;
+                  if (!repositorySync.listFiles) {
+                    toolOutput = "Repository file listing is not supported.";
+                  } else if (targets.length === 0) {
+                    toolOutput = requestedRepo
+                      ? `Unknown repository "${requestedRepo}". Configured: ${repos.join(", ")}`
+                      : "No repositories are configured.";
+                  } else {
+                    const sections: string[] = [];
+                    for (const repo of targets) {
+                      try {
+                        const res = await repositorySync.listFiles(repo, pathPrefix);
+                        const note = res.truncated
+                          ? "\n...(truncated; specify pathPrefix to narrow)"
+                          : "";
+                        sections.push(
+                          res.files.length > 0
+                            ? `[${repo} (${res.branch})]\n${res.files.join("\n")}${note}`
+                            : `[${repo} (${res.branch})]\n(no matching files)`,
+                        );
+                      } catch (error) {
+                        sections.push(
+                          `[${repo}] Error: ${error instanceof Error ? error.message : String(error)}`,
                         );
                       }
-                    } catch (error) {
-                      linesOut.push(
-                        `[${repo}] Error: ${error instanceof Error ? error.message : String(error)}`,
-                      );
+                    }
+                    toolOutput = sections.join("\n\n");
+                  }
+                  messages.push({
+                    role: "tool",
+                    toolCallId: call.id,
+                    name: call.name,
+                    content: toolOutput,
+                  });
+                } else if (call.name === "grep_code") {
+                  await updateProgress("💻 正在检索仓库代码...");
+                  const repos = getRepositories();
+                  const query =
+                    typeof call.arguments.query === "string" ? call.arguments.query.trim() : "";
+                  const requestedRepo =
+                    typeof call.arguments.repo === "string" ? call.arguments.repo.trim() : "";
+                  const pathPrefix =
+                    typeof call.arguments.pathPrefix === "string"
+                      ? call.arguments.pathPrefix.trim()
+                      : undefined;
+                  const isRegex = call.arguments.isRegex === true;
+                  const targets = requestedRepo
+                    ? repos.includes(requestedRepo)
+                      ? [requestedRepo]
+                      : []
+                    : repos;
+                  let toolOutput: string;
+                  if (!repositorySync.grep) {
+                    toolOutput = "Code grep is not supported.";
+                  } else if (!query) {
+                    toolOutput = "Query must not be empty.";
+                  } else if (targets.length === 0) {
+                    toolOutput = requestedRepo
+                      ? `Unknown repository "${requestedRepo}". Configured: ${repos.join(", ")}`
+                      : "No repositories are configured.";
+                  } else {
+                    const linesOut: string[] = [];
+                    let anyTruncated = false;
+                    for (const repo of targets) {
+                      try {
+                        const res = await repositorySync.grep(repo, query, {
+                          ...(pathPrefix ? { pathPrefix } : {}),
+                          isRegex,
+                        });
+                        if (res.truncated) {
+                          anyTruncated = true;
+                        }
+                        for (const m of res.matches) {
+                          const url = `https://github.com/${m.repository}/blob/${m.branch}/${m.path}#L${m.line}`;
+                          linesOut.push(`${m.repository}/${m.path}:${m.line}: ${m.text} (${url})`);
+                        }
+                        for (const m of res.matches.slice(0, 5)) {
+                          citedSources.add(
+                            `https://github.com/${m.repository}/blob/${m.branch}/${m.path}#L${m.line}`,
+                          );
+                        }
+                      } catch (error) {
+                        linesOut.push(
+                          `[${repo}] Error: ${error instanceof Error ? error.message : String(error)}`,
+                        );
+                      }
+                    }
+                    if (linesOut.length === 0) {
+                      toolOutput = `No matches found for "${query}".`;
+                    } else {
+                      const suffix = anyTruncated
+                        ? "\n...(results truncated; narrow with pathPrefix or a more specific query)"
+                        : "";
+                      toolOutput = `${linesOut.join("\n")}${suffix}`;
                     }
                   }
-                  if (linesOut.length === 0) {
-                    toolOutput = `No matches found for "${query}".`;
+                  messages.push({
+                    role: "tool",
+                    toolCallId: call.id,
+                    name: call.name,
+                    content: toolOutput,
+                  });
+                } else if (call.name === "read_repo_file") {
+                  const repos = getRepositories();
+                  const requestedRepo =
+                    typeof call.arguments.repo === "string" ? call.arguments.repo.trim() : "";
+                  const filePath =
+                    typeof call.arguments.path === "string" ? call.arguments.path.trim() : "";
+                  const startLine =
+                    typeof call.arguments.startLine === "number"
+                      ? call.arguments.startLine
+                      : undefined;
+                  const endLine =
+                    typeof call.arguments.endLine === "number" ? call.arguments.endLine : undefined;
+                  const targetRepo = requestedRepo || (repos.length === 1 ? (repos[0] ?? "") : "");
+                  let toolOutput: string;
+                  if (!repositorySync.readFile) {
+                    toolOutput = "Reading repository files is not supported.";
+                  } else if (!filePath) {
+                    toolOutput = "File path is required.";
+                  } else if (!targetRepo || !repos.includes(targetRepo)) {
+                    toolOutput = `Invalid or missing repository "${requestedRepo}". Configured: ${repos.join(", ")}`;
                   } else {
-                    const suffix = anyTruncated
-                      ? "\n...(results truncated; narrow with pathPrefix or a more specific query)"
-                      : "";
-                    toolOutput = `${linesOut.join("\n")}${suffix}`;
+                    try {
+                      const res = await repositorySync.readFile(targetRepo, filePath, {
+                        ...(startLine !== undefined ? { startLine } : {}),
+                        ...(endLine !== undefined ? { endLine } : {}),
+                      });
+                      const source = `https://github.com/${res.repository}/blob/${res.branch}/${res.path}#L${res.startLine}-L${res.endLine}`;
+                      citedSources.add(source);
+                      toolOutput = `[Source: ${source} (lines ${res.startLine}-${res.endLine} of ${res.totalLines})]\n${res.content}`;
+                    } catch (error) {
+                      toolOutput = `Error reading file: ${error instanceof Error ? error.message : String(error)}`;
+                    }
                   }
-                }
-                messages.push({
-                  role: "tool",
-                  toolCallId: call.id,
-                  name: call.name,
-                  content: toolOutput,
-                });
-              } else if (call.name === "read_repo_file") {
-                const repos = getRepositories();
-                const requestedRepo =
-                  typeof call.arguments.repo === "string" ? call.arguments.repo.trim() : "";
-                const filePath =
-                  typeof call.arguments.path === "string" ? call.arguments.path.trim() : "";
-                const startLine =
-                  typeof call.arguments.startLine === "number"
-                    ? call.arguments.startLine
-                    : undefined;
-                const endLine =
-                  typeof call.arguments.endLine === "number" ? call.arguments.endLine : undefined;
-                const targetRepo = requestedRepo || (repos.length === 1 ? (repos[0] ?? "") : "");
-                let toolOutput: string;
-                if (!repositorySync.readFile) {
-                  toolOutput = "Reading repository files is not supported.";
-                } else if (!filePath) {
-                  toolOutput = "File path is required.";
-                } else if (!targetRepo || !repos.includes(targetRepo)) {
-                  toolOutput = `Invalid or missing repository "${requestedRepo}". Configured: ${repos.join(", ")}`;
-                } else {
-                  try {
-                    const res = await repositorySync.readFile(targetRepo, filePath, {
-                      ...(startLine !== undefined ? { startLine } : {}),
-                      ...(endLine !== undefined ? { endLine } : {}),
-                    });
-                    const source = `https://github.com/${res.repository}/blob/${res.branch}/${res.path}#L${res.startLine}-L${res.endLine}`;
-                    citedSources.add(source);
-                    toolOutput = `[Source: ${source} (lines ${res.startLine}-${res.endLine} of ${res.totalLines})]\n${res.content}`;
-                  } catch (error) {
-                    toolOutput = `Error reading file: ${error instanceof Error ? error.message : String(error)}`;
+                  messages.push({
+                    role: "tool",
+                    toolCallId: call.id,
+                    name: call.name,
+                    content: toolOutput,
+                  });
+                } else if (call.name === "propose_memory") {
+                  const fact =
+                    typeof call.arguments.fact === "string" ? call.arguments.fact.trim() : "";
+                  let toolContent = "Ignored empty memory fact.";
+                  if (fact) {
+                    if (hasDuplicateMemoryOrProposal(message.sender.openId, fact)) {
+                      toolContent =
+                        "Skipped duplicate memory proposal (already remembered or pending approval).";
+                    } else {
+                      await submitMemoryProposals(
+                        [
+                          {
+                            userOpenId: message.sender.openId,
+                            content: fact,
+                            source: "model",
+                          },
+                        ],
+                        "Memory Proposal",
+                        `Proposed during conversation for ${message.sender.name ?? message.sender.openId}.`,
+                      );
+                      toolContent = "Memory proposal submitted for Owner approval.";
+                    }
                   }
-                }
-                messages.push({
-                  role: "tool",
-                  toolCallId: call.id,
-                  name: call.name,
-                  content: toolOutput,
-                });
-              } else if (call.name === "propose_memory") {
-                const fact =
-                  typeof call.arguments.fact === "string" ? call.arguments.fact.trim() : "";
-                if (fact) {
-                  await submitMemoryProposals(
-                    [
-                      {
-                        userOpenId: message.sender.openId,
-                        content: fact,
-                        source: "model",
-                      },
-                    ],
-                    "Memory Proposal",
-                    `Proposed during conversation for ${message.sender.name ?? message.sender.openId}.`,
+                  messages.push({
+                    role: "tool",
+                    toolCallId: call.id,
+                    name: call.name,
+                    content: toolContent,
+                  });
+                } else if (call.name === "escalate_to_owner") {
+                  const reason =
+                    typeof call.arguments.reason === "string"
+                      ? call.arguments.reason
+                      : "Unable to answer from Knowledge Base and Memories";
+                  const link = `https://applink.feishu.cn/client/chat/open?openChatId=${encodeURIComponent(message.chatId)}`;
+                  const asker = message.sender.name
+                    ? `${message.sender.name} (${message.sender.openId})`
+                    : message.sender.openId;
+                  await feishu.sendPrivateMessage({
+                    openId: settings.ownerOpenId,
+                    text: [
+                      `Escalation from ${asker}:`,
+                      `Question: ${message.text}`,
+                      `Reason: ${reason}`,
+                      `Chat: ${link}`,
+                      `Message ID: ${message.messageId}`,
+                    ].join("\n"),
+                  });
+                  insertEscalation.run(
+                    topicId,
+                    message.chatId,
+                    message.chatType,
+                    message.messageId ?? null,
+                    message.sender.openId,
+                    message.sender.name ?? null,
+                    message.text,
+                    reason,
+                    clock.now().getTime(),
                   );
+                  escalated = true;
+                  messages.push({
+                    role: "tool",
+                    toolCallId: call.id,
+                    name: call.name,
+                    content:
+                      "The Owner has been privately notified. Tell the user you do not know and that the Owner has been notified.",
+                  });
+                } else {
+                  messages.push({
+                    role: "tool",
+                    toolCallId: call.id,
+                    name: call.name,
+                    content: `Unknown tool: ${call.name}`,
+                  });
                 }
+              } catch (toolError) {
+                console.error(`tool ${call.name} failed`, toolError);
                 messages.push({
                   role: "tool",
                   toolCallId: call.id,
                   name: call.name,
-                  content: fact
-                    ? "Memory proposal submitted for Owner approval."
-                    : "Ignored empty memory fact.",
-                });
-              } else if (call.name === "escalate_to_owner") {
-                const reason =
-                  typeof call.arguments.reason === "string"
-                    ? call.arguments.reason
-                    : "Unable to answer from Knowledge Base and Memories";
-                const link = `https://applink.feishu.cn/client/chat/open?openChatId=${encodeURIComponent(message.chatId)}`;
-                const asker = message.sender.name
-                  ? `${message.sender.name} (${message.sender.openId})`
-                  : message.sender.openId;
-                await feishu.sendPrivateMessage({
-                  openId: settings.ownerOpenId,
-                  text: [
-                    `Escalation from ${asker}:`,
-                    `Question: ${message.text}`,
-                    `Reason: ${reason}`,
-                    `Chat: ${link}`,
-                    `Message ID: ${message.messageId}`,
-                  ].join("\n"),
-                });
-                escalated = true;
-                messages.push({
-                  role: "tool",
-                  toolCallId: call.id,
-                  name: call.name,
-                  content:
-                    "The Owner has been privately notified. Tell the user you do not know and that the Owner has been notified.",
-                });
-              } else {
-                messages.push({
-                  role: "tool",
-                  toolCallId: call.id,
-                  name: call.name,
-                  content: `Unknown tool: ${call.name}`,
+                  content: `Tool ${call.name} failed: ${toolError instanceof Error ? toolError.message : String(toolError)}`,
                 });
               }
             }
@@ -2072,12 +2731,9 @@ export function createBot(dependencies: BotDependencies): Bot {
             const response = await llm.chat({ model: settings.chatModel, messages, tools: [] });
             finalText = response.text?.trim() ?? null;
           }
-        } catch {
-          await feishu.replyInTopic({
-            chatId: message.chatId,
-            topicId,
-            text: MODEL_OFFLINE_REPLY,
-          });
+        } catch (error) {
+          console.error("failed to generate chat reply", error);
+          await deliverFinalReply(MODEL_OFFLINE_REPLY, "text");
           return;
         }
 
@@ -2090,9 +2746,7 @@ export function createBot(dependencies: BotDependencies): Bot {
 
         const sanitizedText =
           message.chatType === "group"
-            ? finalText
-                .replaceAll(`<at user_id="${settings.ownerOpenId}"></at>`, "the Owner")
-                .replaceAll(`@${settings.ownerOpenId}`, "the Owner")
+            ? sanitizeOwnerMentions(finalText, settings.ownerOpenId)
             : finalText;
 
         const missingCitations = [...citedSources].filter((src) => !sanitizedText.includes(src));
@@ -2103,27 +2757,39 @@ export function createBot(dependencies: BotDependencies): Bot {
 
         recordMessage(topicId, message.chatId, message.chatType, "assistant", outputText);
 
-        await feishu.replyInTopic({
-          chatId: message.chatId,
-          topicId,
-          text: outputText,
-        });
+        await deliverFinalReply(outputText, "markdown");
       },
-      async () => {
-        await feishu.replyInTopic({
-          chatId: message.chatId,
-          topicId,
-          text: THINKING_REPLY,
-        });
-      },
+      thinkingCardId
+        ? undefined
+        : async () => {
+            await feishu.replyInTopic({
+              chatId: message.chatId,
+              topicId,
+              text: THINKING_REPLY,
+            });
+          },
+      "high",
     );
   }
 
   async function extractTopic(
-    topic: { topic_id: string; last_message_at: number },
+    topic: {
+      topic_id: string;
+      last_message_at: number;
+      last_extracted_message_id: number | null;
+    },
     cardTitle: string,
+    forceFullHistory = false,
   ): Promise<{ failed: boolean; proposalsCreated: number }> {
-    const rows = selectConversationMessages.all(topic.topic_id);
+    const incrementalRows =
+      !forceFullHistory && topic.last_extracted_message_id !== null
+        ? selectConversationMessagesAfter.all(topic.topic_id, topic.last_extracted_message_id)
+        : selectConversationMessages.all(topic.topic_id);
+    const rows =
+      incrementalRows.length > 0 || !forceFullHistory
+        ? incrementalRows
+        : selectConversationMessages.all(topic.topic_id);
+    const maxMessageId = rows.at(-1)?.id ?? topic.last_extracted_message_id;
     const speakers = new Set<string>();
     for (const row of rows) {
       if (row.role === "user" && row.sender_open_id) {
@@ -2131,7 +2797,7 @@ export function createBot(dependencies: BotDependencies): Bot {
       }
     }
     if (speakers.size === 0) {
-      markConversationExtracted.run(topic.last_message_at, topic.topic_id);
+      markConversationExtracted.run(topic.last_message_at, maxMessageId, topic.topic_id);
       return { failed: false, proposalsCreated: 0 };
     }
 
@@ -2160,30 +2826,35 @@ export function createBot(dependencies: BotDependencies): Bot {
 
     let extractionText: string | null = null;
     let failed = false;
-    await enqueueLlmWork(async () => {
-      try {
-        const response = await llm.chat({
-          model: settings.chatModel,
-          messages: [
-            { role: "system", content: getPrompts().extraction },
-            {
-              role: "user",
-              content: [
-                "Existing Memories per speaker:",
-                ...existingSections,
-                "",
-                "Conversation transcript:",
-                transcript,
-              ].join("\n"),
-            },
-          ],
-          tools: [],
-        });
-        extractionText = response.text;
-      } catch {
-        failed = true;
-      }
-    });
+    await enqueueLlmWork(
+      async () => {
+        try {
+          const response = await llm.chat({
+            model: settings.chatModel,
+            messages: [
+              { role: "system", content: getPrompts().extraction },
+              {
+                role: "user",
+                content: [
+                  "Existing Memories per speaker:",
+                  ...existingSections,
+                  "",
+                  "Conversation transcript:",
+                  transcript,
+                ].join("\n"),
+              },
+            ],
+            tools: [],
+          });
+          extractionText = response.text;
+        } catch (error) {
+          console.error("memory extraction failed", error);
+          failed = true;
+        }
+      },
+      undefined,
+      "low",
+    );
 
     if (failed) {
       return { failed: true, proposalsCreated: 0 };
@@ -2196,6 +2867,7 @@ export function createBot(dependencies: BotDependencies): Bot {
       source: "idle_extraction";
       targetMemoryId: number | null;
     }> = [];
+    const seenInBatch = new Set<string>();
 
     for (const item of parsed) {
       if (!speakers.has(item.speakerOpenId)) {
@@ -2205,6 +2877,14 @@ export function createBot(dependencies: BotDependencies): Bot {
       if (!fact) {
         continue;
       }
+      const dedupKey = `${item.speakerOpenId}::${normalizeFactForDedup(fact)}`;
+      if (seenInBatch.has(dedupKey)) {
+        continue;
+      }
+      if (hasDuplicateMemoryOrProposal(item.speakerOpenId, fact)) {
+        continue;
+      }
+      seenInBatch.add(dedupKey);
       let targetMemoryId: number | null = null;
       if (item.op === "update" && typeof item.memoryId === "number") {
         const speakerMemories = existingBySpeaker.get(item.speakerOpenId) ?? [];
@@ -2228,7 +2908,7 @@ export function createBot(dependencies: BotDependencies): Bot {
       );
     }
 
-    markConversationExtracted.run(topic.last_message_at, topic.topic_id);
+    markConversationExtracted.run(topic.last_message_at, maxMessageId, topic.topic_id);
     return { failed: false, proposalsCreated: validProposals.length };
   }
 
@@ -2281,6 +2961,7 @@ export function createBot(dependencies: BotDependencies): Bot {
       try {
         const nowMs = clock.now().getTime();
         expirePendingProposals.run(nowMs, nowMs);
+        pruneRateLimitEvents.run(nowMs - getRateLimit().windowSeconds * 1000);
         await attempt(async () => {
           const result = await syncRepositories(false);
           failures.push(...result.errors);
@@ -2319,10 +3000,128 @@ export function createBot(dependencies: BotDependencies): Bot {
       await syncCardForProposal(proposal.card_id);
       return true;
     },
-    async syncRepositoriesNow() {
+    async syncDocumentCard(input) {
+      if (!input.cardId) {
+        return false;
+      }
+      if (input.action === "promoted") {
+        await feishu.updateCard(input.cardId, {
+          openId: settings.ownerOpenId,
+          title: "Document Promoted",
+          body: `"${input.name}" (uploaded by ${input.uploaderOpenId}) has been promoted to the Knowledge Base via Admin Console.`,
+          items: [],
+        });
+      } else {
+        await feishu.updateCard(input.cardId, {
+          openId: settings.ownerOpenId,
+          title: "Document Deleted",
+          body: `"${input.name}" (uploaded by ${input.uploaderOpenId}) was deleted via Admin Console.`,
+          items: [],
+        });
+      }
+      return true;
+    },
+    async debugSearch(rawQuery) {
+      const query = rawQuery.trim();
+      const startedAt = Date.now();
+      const ftsQuery = buildFtsQuery(query);
+      let vectorHits: VectorHitRow[] = [];
+      let embedAvailable = false;
+      if (query) {
+        try {
+          const [queryEmbedding] = await llm.embed([query]);
+          if (queryEmbedding) {
+            embedAvailable = true;
+            const serialized = serializeEmbedding(queryEmbedding);
+            vectorHits = searchKbVectorChunks.all(serialized);
+          }
+        } catch {
+          embedAvailable = false;
+        }
+      }
+
+      let ftsHits: FtsHitRow[] = [];
+      if (ftsQuery) {
+        try {
+          ftsHits = searchKbFtsChunks.all(ftsQuery);
+        } catch {
+          ftsHits = [];
+        }
+      }
+
+      const rrfCandidates = rankCandidatesRrf(vectorHits, ftsHits);
+      const rerankerConfigured = Boolean(reranker);
+      let rerankerUsed = false;
+      let rerankedHits = rrfCandidates;
+      if (reranker && rrfCandidates.length > 1) {
+        try {
+          const docs = rrfCandidates.map((c) =>
+            formatEmbeddingText(c.name, c.section_path, c.content),
+          );
+          const results = await reranker.rerank(
+            query,
+            docs,
+            Math.min(RERANK_TOP_N, rrfCandidates.length),
+          );
+          if (results.length > 0) {
+            rerankerUsed = true;
+            const topScore = results[0]?.score ?? 0;
+            const reordered: SearchHit[] = [];
+            for (const item of results) {
+              const hit = rrfCandidates[item.index];
+              if (!hit) continue;
+              if (topScore >= 0.15 && item.score < 0.01 && reordered.length >= 2) {
+                continue;
+              }
+              reordered.push({ ...hit, score: item.score });
+            }
+            if (reordered.length > 0) {
+              rerankedHits = reordered;
+            }
+          }
+        } catch {
+          rerankerUsed = false;
+        }
+      }
+
+      const finalHits = diversifyAndMergeHits(rerankedHits);
+      const toDebugHit = (hit: SearchHit): DebugHitItem => ({
+        chunkId: hit.chunk_id,
+        documentId: hit.document_id,
+        kind: hit.kind,
+        name: hit.name,
+        sectionPath: hit.section_path,
+        startLine: hit.start_line,
+        endLine: hit.end_line,
+        score: hit.score,
+        citation: formatCitation(hit),
+        content: hit.content,
+      });
+
+      return {
+        query,
+        ftsQuery,
+        embedAvailable,
+        rerankerConfigured,
+        rerankerUsed,
+        latencyMs: Date.now() - startedAt,
+        vectorHits: vectorHits.map((r) => toDebugHit({ ...r, score: 1 - r.distance })),
+        ftsHits: ftsHits.map((r) => toDebugHit({ ...r, score: -r.bm25_rank })),
+        rrfCandidates: rrfCandidates.map(toDebugHit),
+        rerankedHits: rerankedHits.map(toDebugHit),
+        finalHits: finalHits.map(toDebugHit),
+      };
+    },
+    async syncRepositoriesNow(options = {}) {
       repoFailedAt.clear();
       const result = await syncRepositories(true);
-      await processIndexJobs();
+      if (options.backgroundIndex) {
+        void processIndexJobs().catch((error) => {
+          console.error("background index after repo sync failed", error);
+        });
+      } else {
+        await processIndexJobs();
+      }
       return { synced: result.synced, failures: result.failures };
     },
     async processIndexJobsNow() {
@@ -2336,11 +3135,73 @@ export function createBot(dependencies: BotDependencies): Bot {
       if (!(await llm.healthCheck())) {
         throw new Error("Chat model is currently offline");
       }
-      const outcome = await extractTopic(topic, "Memory Extraction Proposals");
+      const outcome = await extractTopic(topic, "Memory Extraction Proposals", true);
       if (outcome.failed) {
         throw new Error("Memory extraction failed");
       }
       return { proposalsCreated: outcome.proposalsCreated };
+    },
+    async rebuildConversationSummary(topicId) {
+      const topic = selectConversationByTopic.get(topicId);
+      if (!topic) {
+        throw new Error(`Conversation not found: ${topicId}`);
+      }
+      const rows = selectConversationMessages.all(topicId);
+      if (rows.length === 0) {
+        updateConversationSummary.run(null, null, topicId);
+        return { summary: null, summaryUntilMessageId: null };
+      }
+      if (!(await llm.healthCheck())) {
+        throw new Error("Chat model is currently offline");
+      }
+      const { recentMessagesToKeep } = getConversationSettings();
+      const targetRows =
+        rows.length > recentMessagesToKeep
+          ? rows.slice(0, rows.length - recentMessagesToKeep)
+          : rows;
+      const lastIncluded = targetRows.at(-1);
+      if (!lastIncluded) {
+        return { summary: null, summaryUntilMessageId: null };
+      }
+      const transcript = targetRows
+        .map((row) =>
+          row.role === "assistant"
+            ? `Assistant: ${row.content}`
+            : `${row.sender_name ?? row.sender_open_id ?? "User"}: ${row.content}`,
+        )
+        .join("\n");
+
+      let nextSummary: string | null = null;
+      await enqueueLlmWork(
+        async () => {
+          const response = await llm.chat({
+            model: settings.chatModel,
+            messages: [
+              { role: "system", content: getPrompts().summary },
+              { role: "user", content: `Messages to summarize:\n${transcript}` },
+            ],
+            tools: [],
+          });
+          nextSummary = response.text?.trim() ?? null;
+        },
+        undefined,
+        "low",
+      );
+      if (!nextSummary) {
+        throw new Error("Model returned an empty summary");
+      }
+      updateConversationSummary.run(nextSummary, lastIncluded.id, topicId);
+      return { summary: nextSummary, summaryUntilMessageId: lastIncluded.id };
+    },
+    async importFeishuDocument(url) {
+      return importFeishuDoc({
+        url,
+        uploaderOpenId: settings.ownerOpenId,
+        uploaderName: selectMemberName.get(settings.ownerOpenId)?.name ?? null,
+        notifyChatId: null,
+        notifyTopicId: null,
+        triggerBackgroundIndex: true,
+      });
     },
     getStatus() {
       return {
@@ -2555,4 +3416,13 @@ function formatCitation(hit: SearchHit): string {
     return `https://github.com/${hit.repo_name}/blob/${branch}/${hit.file_path}#L${hit.start_line}-L${hit.end_line}`;
   }
   return hit.name;
+}
+
+function sanitizeOwnerMentions(text: string, ownerOpenId: string): string {
+  const escapedId = ownerOpenId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const atTagPattern = new RegExp(
+    `<at\\s+(?:user_)?id=(?:"|')?${escapedId}(?:"|')?[^>]*>[^<]*</at>`,
+    "g",
+  );
+  return text.replace(atTagPattern, "the Owner").replaceAll(`@${ownerOpenId}`, "the Owner");
 }
