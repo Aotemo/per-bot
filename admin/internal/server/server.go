@@ -3,8 +3,10 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net/http"
 	"path"
 	"path/filepath"
@@ -68,6 +70,7 @@ func (s *Server) registerRoutes() {
 
 	// Proposals
 	s.mux.HandleFunc("GET /api/proposals", s.handleListProposals)
+	s.mux.HandleFunc("POST /api/proposals/batch", s.handleBatchProposals)
 	s.mux.HandleFunc("POST /api/proposals/{id}/approve", s.handleApproveProposal)
 	s.mux.HandleFunc("POST /api/proposals/{id}/reject", s.handleRejectProposal)
 	s.mux.HandleFunc("POST /api/proposals/{id}/adopt", s.handleAdoptProposal)
@@ -77,19 +80,34 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/config", s.handleUpdateConfig)
 	s.mux.HandleFunc("POST /api/config/test-connection", s.handleTestConnection)
 
-	// Knowledge Base Documents
+	// Knowledge Base Documents & Retrieval Playground
 	s.mux.HandleFunc("GET /api/documents", s.handleListDocuments)
 	s.mux.HandleFunc("GET /api/documents/{id}", s.handleGetDocument)
 	s.mux.HandleFunc("POST /api/documents/upload", s.handleUploadDocument)
+	s.mux.HandleFunc("POST /api/documents/import-feishu", s.handleImportFeishuDocument)
 	s.mux.HandleFunc("POST /api/documents/{id}/promote", s.handlePromoteDocument)
 	s.mux.HandleFunc("DELETE /api/documents/{id}", s.handleDeleteDocument)
 	s.mux.HandleFunc("POST /api/documents/reindex", s.handleReindexDocuments)
 	s.mux.HandleFunc("POST /api/repos/sync", s.handleSyncRepos)
+	s.mux.HandleFunc("POST /api/knowledge/search-debug", s.handleDebugSearch)
 
 	// Conversations
 	s.mux.HandleFunc("GET /api/conversations", s.handleListConversations)
+	s.mux.HandleFunc("POST /api/conversations/batch-delete", s.handleBatchDeleteConversations)
 	s.mux.HandleFunc("GET /api/conversations/{topicId}", s.handleGetConversation)
+	s.mux.HandleFunc("PATCH /api/conversations/{topicId}", s.handleUpdateConversationMeta)
+	s.mux.HandleFunc("DELETE /api/conversations/{topicId}", s.handleDeleteConversation)
+	s.mux.HandleFunc("PUT /api/conversations/{topicId}/summary", s.handleUpdateConversationSummary)
+	s.mux.HandleFunc("POST /api/conversations/{topicId}/rebuild-summary", s.handleRebuildConversationSummary)
+	s.mux.HandleFunc("PUT /api/conversations/{topicId}/messages/{id}", s.handleUpdateConversationMessage)
+	s.mux.HandleFunc("DELETE /api/conversations/{topicId}/messages/{id}", s.handleDeleteConversationMessage)
 	s.mux.HandleFunc("POST /api/conversations/{topicId}/extract", s.handleExtractConversation)
+
+	// Escalations
+	s.mux.HandleFunc("GET /api/escalations", s.handleListEscalations)
+	s.mux.HandleFunc("POST /api/escalations/{id}/resolve", s.handleResolveEscalation)
+	s.mux.HandleFunc("POST /api/escalations/{id}/reopen", s.handleReopenEscalation)
+	s.mux.HandleFunc("DELETE /api/escalations/{id}", s.handleDeleteEscalation)
 }
 
 func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
@@ -190,6 +208,13 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	ip := auth.ClientIP(r)
+	if allowed, retryAfter := s.deps.Auth.CheckLoginAllowed(ip); !allowed {
+		secs := int(math.Ceil(retryAfter.Seconds()))
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		writeError(w, http.StatusTooManyRequests, fmt.Sprintf("登录失败次数过多，请在 %d 秒后重试", secs))
+		return
+	}
 	var body struct {
 		Token string `json:"token"`
 	}
@@ -198,15 +223,17 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.deps.Auth.VerifyToken(body.Token) {
+		s.deps.Auth.RecordLoginFailure(ip)
 		writeError(w, http.StatusUnauthorized, "访问口令不正确")
 		return
 	}
-	s.deps.Auth.SetSessionCookie(w)
+	s.deps.Auth.ResetLoginFailures(ip)
+	s.deps.Auth.SetSessionCookie(w, r)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) handleAuthLogout(w http.ResponseWriter, _ *http.Request) {
-	s.deps.Auth.ClearSessionCookie(w)
+func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	s.deps.Auth.ClearSessionCookie(w, r)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -234,6 +261,7 @@ func (s *Server) handleSystemStatus(w http.ResponseWriter, r *http.Request) {
 		"pendingProposals": counts.PendingProposals,
 		"pendingIndexJobs": counts.PendingIndexJobs,
 		"failedIndexJobs":  counts.FailedIndexJobs,
+		"openEscalations":  counts.OpenEscalations,
 		"ownerOpenId":      cfg.OwnerOpenID,
 	}
 
@@ -442,6 +470,41 @@ func (s *Server) handleAdoptProposal(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "memoryId": memoryID})
 }
 
+func (s *Server) handleBatchProposals(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Action string  `json:"action"`
+		IDs    []int64 `json:"ids"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "无效的 JSON 请求")
+		return
+	}
+	if body.Action != "approve" && body.Action != "reject" {
+		writeError(w, http.StatusBadRequest, `action 必须为 "approve" 或 "reject"`)
+		return
+	}
+	if len(body.IDs) == 0 {
+		writeError(w, http.StatusBadRequest, "ids 不能为空")
+		return
+	}
+	resolved, cardIDs, err := s.deps.DB.BatchResolveProposals(body.IDs, body.Action, time.Now().UnixMilli())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	syncedCards := 0
+	for _, id := range cardIDs {
+		if synced, err := s.deps.Node.SyncProposalCard(r.Context(), id); err == nil && synced {
+			syncedCards++
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"resolved":    resolved,
+		"syncedCards": syncedCards,
+	})
+}
+
 func (s *Server) handleGetConfig(w http.ResponseWriter, _ *http.Request) {
 	yamlCfg, envView, _, err := s.deps.ConfigStore.Load()
 	if err != nil {
@@ -577,6 +640,10 @@ func (s *Server) handleUploadDocument(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	content := docparse.ExtractDocumentText(fileName, rawBytes)
+	if err := docparse.ValidateExtractedText(content); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	docID, err := s.deps.DB.UploadOwnerDocument(s.ownerOpenID(), fileName, content, time.Now().UnixMilli())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -596,13 +663,38 @@ func (s *Server) handleUploadDocument(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleImportFeishuDocument(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		URL string `json:"url"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "无效的 JSON 请求")
+		return
+	}
+	docURL := strings.TrimSpace(body.URL)
+	if docURL == "" {
+		writeError(w, http.StatusBadRequest, "请填写飞书文档链接")
+		return
+	}
+	res, err := s.deps.Node.ImportFeishuDoc(r.Context(), docURL)
+	if errors.Is(err, nodeclient.ErrOffline) {
+		writeError(w, http.StatusServiceUnavailable, "Bot 当前离线，无法读取并导入飞书文档")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, res)
+}
+
 func (s *Server) handlePromoteDocument(w http.ResponseWriter, r *http.Request) {
 	id, err := parseID(r, "id")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "无效的文档 ID")
 		return
 	}
-	err = s.deps.DB.PromoteDocument(id, time.Now().UnixMilli())
+	cardInfo, err := s.deps.DB.PromoteDocument(id, time.Now().UnixMilli())
 	if errors.Is(err, db.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "辅助文档不存在或已提升")
 		return
@@ -611,7 +703,13 @@ func (s *Server) handlePromoteDocument(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	cardSynced := false
+	if cardInfo.CardID != "" {
+		if synced, err := s.deps.Node.SyncDocumentCard(r.Context(), cardInfo.CardID, cardInfo.Name, cardInfo.UploaderOpenID, "promoted"); err == nil {
+			cardSynced = synced
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "cardSynced": cardSynced})
 }
 
 func (s *Server) handleDeleteDocument(w http.ResponseWriter, r *http.Request) {
@@ -620,7 +718,7 @@ func (s *Server) handleDeleteDocument(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "无效的文档 ID")
 		return
 	}
-	err = s.deps.DB.DeleteDocument(id)
+	cardInfo, err := s.deps.DB.DeleteDocument(id)
 	if errors.Is(err, db.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "文档不存在")
 		return
@@ -629,7 +727,13 @@ func (s *Server) handleDeleteDocument(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	cardSynced := false
+	if cardInfo.CardID != "" {
+		if synced, err := s.deps.Node.SyncDocumentCard(r.Context(), cardInfo.CardID, cardInfo.Name, cardInfo.UploaderOpenID, "deleted"); err == nil {
+			cardSynced = synced
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "cardSynced": cardSynced})
 }
 
 func (s *Server) handleReindexDocuments(w http.ResponseWriter, r *http.Request) {
@@ -675,6 +779,31 @@ func (s *Server) handleSyncRepos(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+func (s *Server) handleDebugSearch(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Query string `json:"query"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "无效的 JSON 请求")
+		return
+	}
+	query := strings.TrimSpace(body.Query)
+	if query == "" {
+		writeError(w, http.StatusBadRequest, "请输入检索测试问题")
+		return
+	}
+	res, err := s.deps.Node.DebugSearch(r.Context(), query)
+	if errors.Is(err, nodeclient.ErrOffline) {
+		writeError(w, http.StatusServiceUnavailable, "Bot 当前离线，无法执行检索调试")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (s *Server) handleListConversations(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query().Get("q")
 	chatType := r.URL.Query().Get("chatType")
@@ -700,6 +829,145 @@ func (s *Server) handleGetConversation(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, detail)
 }
 
+func (s *Server) handleDeleteConversation(w http.ResponseWriter, r *http.Request) {
+	topicID := r.PathValue("topicId")
+	err := s.deps.DB.DeleteConversation(topicID)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "对话不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleBatchDeleteConversations(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		TopicIDs []string `json:"topicIds"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "无效的 JSON 请求")
+		return
+	}
+	if len(body.TopicIDs) == 0 {
+		writeError(w, http.StatusBadRequest, "topicIds 不能为空")
+		return
+	}
+	deleted, err := s.deps.DB.BatchDeleteConversations(body.TopicIDs)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": deleted})
+}
+
+func (s *Server) handleUpdateConversationMeta(w http.ResponseWriter, r *http.Request) {
+	topicID := r.PathValue("topicId")
+	var body struct {
+		Title string `json:"title"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "无效的 JSON 请求")
+		return
+	}
+	err := s.deps.DB.UpdateConversationTitle(topicID, body.Title)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "对话不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleUpdateConversationSummary(w http.ResponseWriter, r *http.Request) {
+	topicID := r.PathValue("topicId")
+	var body struct {
+		Summary string `json:"summary"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "无效的 JSON 请求")
+		return
+	}
+	err := s.deps.DB.UpdateConversationSummary(topicID, body.Summary)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "对话不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleRebuildConversationSummary(w http.ResponseWriter, r *http.Request) {
+	topicID := r.PathValue("topicId")
+	res, err := s.deps.Node.RebuildConversationSummary(r.Context(), topicID)
+	if errors.Is(err, nodeclient.ErrOffline) {
+		writeError(w, http.StatusServiceUnavailable, "Bot 当前离线，无法重新生成摘要")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleUpdateConversationMessage(w http.ResponseWriter, r *http.Request) {
+	topicID := r.PathValue("topicId")
+	id, err := parseID(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的消息 ID")
+		return
+	}
+	var body struct {
+		Content string `json:"content"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "无效的 JSON 请求")
+		return
+	}
+	if strings.TrimSpace(body.Content) == "" {
+		writeError(w, http.StatusBadRequest, "消息内容不能为空")
+		return
+	}
+	msg, err := s.deps.DB.UpdateConversationMessage(topicID, id, body.Content)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "消息不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, msg)
+}
+
+func (s *Server) handleDeleteConversationMessage(w http.ResponseWriter, r *http.Request) {
+	topicID := r.PathValue("topicId")
+	id, err := parseID(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的消息 ID")
+		return
+	}
+	err = s.deps.DB.DeleteConversationMessage(topicID, id)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "消息不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 func (s *Server) handleExtractConversation(w http.ResponseWriter, r *http.Request) {
 	topicID := r.PathValue("topicId")
 	res, err := s.deps.Node.ExtractConversation(r.Context(), topicID)
@@ -712,4 +980,76 @@ func (s *Server) handleExtractConversation(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleListEscalations(w http.ResponseWriter, r *http.Request) {
+	status := strings.TrimSpace(r.URL.Query().Get("status"))
+	q := r.URL.Query().Get("q")
+	items, err := s.deps.DB.ListEscalations(status, q)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"escalations": items})
+}
+
+func (s *Server) handleResolveEscalation(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的上报 ID")
+		return
+	}
+	var body struct {
+		Note string `json:"note"`
+	}
+	if err := decodeJSON(r, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "无效的 JSON 请求")
+		return
+	}
+	err = s.deps.DB.ResolveEscalation(id, body.Note, time.Now().UnixMilli())
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "上报记录不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleReopenEscalation(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的上报 ID")
+		return
+	}
+	err = s.deps.DB.ReopenEscalation(id)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "上报记录不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleDeleteEscalation(w http.ResponseWriter, r *http.Request) {
+	id, err := parseID(r, "id")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "无效的上报 ID")
+		return
+	}
+	err = s.deps.DB.DeleteEscalation(id)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "上报记录不存在")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

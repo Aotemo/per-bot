@@ -102,4 +102,37 @@ describe("git repository sync", () => {
 
     await expect(sync.readFile?.("owner/demo", "../secret.txt")).rejects.toThrow(/escapes/);
   });
+
+  it("recovers cleanly from remote force-push and supports deferred sha marker commit", async () => {
+    const base = tempDir();
+    const origin = join(base, "origin");
+    execFileSync("git", ["init", "-b", "main", origin]);
+    execFileSync("git", ["-C", origin, "config", "user.email", "test@example.com"]);
+    execFileSync("git", ["-C", origin, "config", "user.name", "Test"]);
+    writeFileSync(join(origin, "GUIDE.md"), "# Version 1\n");
+    execFileSync("git", ["-C", origin, "add", "."]);
+    execFileSync("git", ["-C", origin, "commit", "-m", "v1"]);
+
+    const sync = createGitRepositorySync({
+      cloneRoot: join(base, "clones"),
+      resolveCloneUrl: () => origin,
+    });
+
+    // Deferred marker commit: not calling commitSyncState means next sync still sees GUIDE.md.
+    const first = await sync.sync("owner/demo", { deferMarkerCommit: true });
+    expect(first.changedFiles.map((f) => f.path)).toEqual(["GUIDE.md"]);
+    const retry = await sync.sync("owner/demo", { deferMarkerCommit: true });
+    expect(retry.changedFiles.map((f) => f.path)).toEqual(["GUIDE.md"]);
+    retry.commitSyncState?.();
+
+    // Rewrite history on origin (simulating force-push).
+    writeFileSync(join(origin, "GUIDE.md"), "# Version 2 (amended)\n");
+    execFileSync("git", ["-C", origin, "add", "."]);
+    execFileSync("git", ["-C", origin, "commit", "--amend", "-m", "v2 amended"]);
+
+    const afterForcePush = await sync.sync("owner/demo");
+    expect(afterForcePush.changedFiles).toEqual([
+      { path: "GUIDE.md", content: "# Version 2 (amended)\n" },
+    ]);
+  });
 });

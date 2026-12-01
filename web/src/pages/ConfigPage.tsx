@@ -82,10 +82,12 @@ export function ConfigPage({
   botOnline,
   onNotify,
   onStatusChanged,
+  onDirtyChange,
 }: {
   botOnline: boolean;
   onNotify: (kind: "success" | "error" | "info", text: string) => void;
   onStatusChanged: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const [original, setOriginal] = useState<ConfigResponse | null>(null);
   const [yamlDraft, setYamlDraft] = useState<ConfigResponse["yaml"] | null>(null);
@@ -148,41 +150,62 @@ export function ConfigPage({
     void loadConfig();
   }, [loadConfig]);
 
-  if (loading || !original || !yamlDraft || !envDraft) {
-    return <div className="p-8 text-center text-sm text-zinc-400">加载配置中...</div>;
-  }
-
   const parsedExtraArgs = extraArgsText
     .split(/\s+/)
     .map((s) => s.trim())
     .filter(Boolean);
 
-  const currentYaml: ConfigResponse["yaml"] = {
-    ...yamlDraft,
-    codebuddy: {
-      ...yamlDraft.codebuddy,
-      extraArgs: parsedExtraArgs,
-    },
-  };
+  const currentYaml: ConfigResponse["yaml"] | null = yamlDraft
+    ? {
+        ...yamlDraft,
+        codebuddy: {
+          ...yamlDraft.codebuddy,
+          extraArgs: parsedExtraArgs,
+        },
+      }
+    : null;
 
-  const isDirty =
-    JSON.stringify(currentYaml) !== JSON.stringify(original.yaml) ||
-    envDraft.feishuAppId !== original.env.feishuAppId ||
-    envDraft.feishuDomain !== original.env.feishuDomain ||
-    envDraft.feishuBotOpenId !== original.env.feishuBotOpenId ||
-    envDraft.ollamaUrl !== original.env.ollamaUrl ||
-    envDraft.rerankerUrl !== original.env.rerankerUrl ||
-    secrets.feishuAppSecret.clear ||
-    secrets.feishuAppSecret.value.trim() !== "" ||
-    secrets.ollamaApiKey.clear ||
-    secrets.ollamaApiKey.value.trim() !== "" ||
-    secrets.rerankerApiKey.clear ||
-    secrets.rerankerApiKey.value.trim() !== "" ||
-    secrets.githubToken.clear ||
-    secrets.githubToken.value.trim() !== "";
+  const isDirty = Boolean(
+    original &&
+      currentYaml &&
+      envDraft &&
+      (JSON.stringify(currentYaml) !== JSON.stringify(original.yaml) ||
+        envDraft.feishuAppId !== original.env.feishuAppId ||
+        envDraft.feishuDomain !== original.env.feishuDomain ||
+        envDraft.feishuBotOpenId !== original.env.feishuBotOpenId ||
+        envDraft.ollamaUrl !== original.env.ollamaUrl ||
+        envDraft.rerankerUrl !== original.env.rerankerUrl ||
+        secrets.feishuAppSecret.clear ||
+        secrets.feishuAppSecret.value.trim() !== "" ||
+        secrets.ollamaApiKey.clear ||
+        secrets.ollamaApiKey.value.trim() !== "" ||
+        secrets.rerankerApiKey.clear ||
+        secrets.rerankerApiKey.value.trim() !== "" ||
+        secrets.githubToken.clear ||
+        secrets.githubToken.value.trim() !== ""),
+  );
+
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+    return () => onDirtyChange?.(false);
+  }, [isDirty, onDirtyChange]);
+
+  useEffect(() => {
+    if (!isDirty) return;
+    function handleBeforeUnload(e: BeforeUnloadEvent) {
+      e.preventDefault();
+      e.returnValue = "";
+    }
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [isDirty]);
+
+  if (loading || !original || !yamlDraft || !currentYaml || !envDraft) {
+    return <div className="p-8 text-center text-sm text-zinc-400">加载配置中...</div>;
+  }
 
   async function handleSave() {
-    if (!envDraft) return;
+    if (!envDraft || !currentYaml) return;
     setSaving(true);
     try {
       const res = await api.updateConfig({
@@ -224,7 +247,10 @@ export function ConfigPage({
   }
 
   async function handleTest(target: "chat" | "ollama" | "reranker" | "github") {
-    if (!envDraft) return;
+    if (!envDraft || !currentYaml) return;
+    if (target === "chat" && isDirty) {
+      onNotify("info", "注意：测试对话模型将检测当前已生效配置，如需测试新修改的模型请先保存。");
+    }
     setTesting(target);
     try {
       const res = await api.testConnection({
@@ -767,7 +793,7 @@ export function ConfigPage({
               className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs text-zinc-700 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
             >
               <PlugZap className="h-3.5 w-3.5" />
-              <span>{testing === "github" ? "测试 GitHub" : "测试 GitHub"}</span>
+              <span>{testing === "github" ? "测试中..." : "测试 GitHub"}</span>
             </button>
           </div>
         </div>
@@ -910,7 +936,7 @@ export function ConfigPage({
 
       {/* Sticky Unsaved Changes Bar */}
       {isDirty && (
-        <div className="fixed right-6 bottom-5 left-[244px] z-40 flex items-center justify-between rounded-xl border border-zinc-300 bg-white/95 px-4 py-3 shadow-lg backdrop-blur dark:border-zinc-700 dark:bg-zinc-900/95">
+        <div className="fixed right-6 bottom-5 left-4 z-40 flex items-center justify-between rounded-xl border border-zinc-300 bg-white/95 px-4 py-3 shadow-lg backdrop-blur md:left-[244px] dark:border-zinc-700 dark:bg-zinc-900/95">
           <span className="text-xs font-medium text-zinc-700 dark:text-zinc-200">
             你有未保存的配置修改
           </span>

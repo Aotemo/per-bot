@@ -14,6 +14,7 @@ export type SystemStatus = {
   pendingProposals: number;
   pendingIndexJobs: number;
   failedIndexJobs: number;
+  openEscalations: number;
   ownerOpenId: string;
 };
 
@@ -192,6 +193,7 @@ export type ConversationListItem = {
   topicId: string;
   chatId: string;
   chatType: "private" | "group" | string;
+  title: string | null;
   createdAt: number;
   lastMessageAt: number;
   lastExtractedAt: number | null;
@@ -215,10 +217,55 @@ export type ConversationDetail = {
   topicId: string;
   chatId: string;
   chatType: string;
+  title: string | null;
   createdAt: number;
   lastMessageAt: number;
   lastExtractedAt: number | null;
   summary: string | null;
   summaryUntilMessageId: number | null;
   messages: ConversationMessage[];
+};
+
+export type EscalationItem = {
+  id: number;
+  topicId: string;
+  chatId: string;
+  chatType: "private" | "group" | string;
+  messageId: string | null;
+  askerOpenId: string;
+  askerName: string | null;
+  question: string;
+  reason: string;
+  status: "open" | "resolved" | string;
+  resolutionNote: string | null;
+  createdAt: number;
+  resolvedAt: number | null;
+};
+
+export type DebugHitItem = {
+  chunkId: number;
+  documentId: number;
+  kind: string;
+  name: string;
+  sectionPath: string | null;
+  startLine: number;
+  endLine: number;
+  score: number;
+  citation: string;
+  content: string;
+};
+
+export type RetrievalDebugResult = {
+  ok: boolean;
+  query: string;
+  ftsQuery: string | null;
+  embedAvailable: boolean;
+  rerankerConfigured: boolean;
+  rerankerUsed: boolean;
+  latencyMs: number;
+  vectorHits: DebugHitItem[];
+  ftsHits: DebugHitItem[];
+  rrfCandidates: DebugHitItem[];
+  rerankedHits: DebugHitItem[];
+  finalHits: DebugHitItem[];
 };

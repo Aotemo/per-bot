@@ -52,10 +52,13 @@ export function MemoriesPage({
   const [users, setUsers] = useState<KnownUser[]>([]);
   const [selectedUser, setSelectedUser] = useState<string>("");
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [pending, setPending] = useState<ProposalItem[]>([]);
   const [history, setHistory] = useState<ProposalItem[]>([]);
   const [historyFilter, setHistoryFilter] = useState<string>("all");
   const [loading, setLoading] = useState(true);
+  const [selectedProposalIds, setSelectedProposalIds] = useState<number[]>([]);
+  const [batchBusy, setBatchBusy] = useState(false);
 
   // Create / edit memory modal
   const [createOpen, setCreateOpen] = useState(false);
@@ -73,42 +76,63 @@ export function MemoriesPage({
     setSubTab(initialSubTab);
   }, [initialSubTab]);
 
-  const loadMemories = useCallback(async () => {
-    const res = await api.getMemories({
-      ...(selectedUser ? { user: selectedUser } : {}),
-      ...(search.trim() ? { q: search.trim() } : {}),
-    });
-    setMemories(res.memories);
-    setUsers(res.users);
-    if (!createUser && res.users.length > 0) {
-      const owner = res.users.find((u) => u.isOwner) ?? res.users[0];
-      if (owner) setCreateUser(owner.openId);
-    }
-  }, [selectedUser, search, createUser]);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedSearch(search.trim()), 250);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
+  const loadMemories = useCallback(
+    async (signal?: AbortSignal) => {
+      setLoading(true);
+      try {
+        const res = await api.getMemories(
+          {
+            ...(selectedUser ? { user: selectedUser } : {}),
+            ...(debouncedSearch ? { q: debouncedSearch } : {}),
+          },
+          signal,
+        );
+        setMemories(res.memories);
+        setUsers(res.users);
+        setCreateUser((prev) => {
+          if (prev || res.users.length === 0) return prev;
+          const owner = res.users.find((u) => u.isOwner) ?? res.users[0];
+          return owner ? owner.openId : prev;
+        });
+      } catch (err) {
+        if ((err as Error).name === "AbortError") return;
+        onNotify("error", err instanceof ApiError ? err.message : "加载记忆数据失败");
+      } finally {
+        if (!signal?.aborted) setLoading(false);
+      }
+    },
+    [selectedUser, debouncedSearch, onNotify],
+  );
 
   const loadProposals = useCallback(async () => {
-    const [pendingRes, historyRes] = await Promise.all([
-      api.getProposals("pending"),
-      api.getProposals("history"),
-    ]);
-    setPending(pendingRes.proposals);
-    setHistory(historyRes.proposals);
-  }, []);
-
-  const refreshAll = useCallback(async () => {
-    setLoading(true);
     try {
-      await Promise.all([loadMemories(), loadProposals()]);
+      const [pendingRes, historyRes] = await Promise.all([
+        api.getProposals("pending"),
+        api.getProposals("history"),
+      ]);
+      setPending(pendingRes.proposals);
+      setHistory(historyRes.proposals);
+      const pendingSet = new Set(pendingRes.proposals.map((p) => p.id));
+      setSelectedProposalIds((prev) => prev.filter((id) => pendingSet.has(id)));
     } catch (err) {
-      onNotify("error", err instanceof ApiError ? err.message : "加载记忆数据失败");
-    } finally {
-      setLoading(false);
+      onNotify("error", err instanceof ApiError ? err.message : "加载记忆提议失败");
     }
-  }, [loadMemories, loadProposals, onNotify]);
+  }, [onNotify]);
 
   useEffect(() => {
-    void refreshAll();
-  }, [refreshAll]);
+    const controller = new AbortController();
+    void loadMemories(controller.signal);
+    return () => controller.abort();
+  }, [loadMemories]);
+
+  useEffect(() => {
+    void loadProposals();
+  }, [loadProposals]);
 
   async function handleCreateMemory(e: FormEvent) {
     e.preventDefault();
@@ -193,6 +217,33 @@ export function MemoriesPage({
       onStatusChanged();
     } catch (err) {
       onNotify("error", err instanceof ApiError ? err.message : "采纳失败");
+    }
+  }
+
+  function toggleProposalSelection(id: number) {
+    setSelectedProposalIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    );
+  }
+
+  async function handleBatchProposals(action: "approve" | "reject") {
+    if (selectedProposalIds.length === 0) return;
+    setBatchBusy(true);
+    try {
+      const res = await api.batchProposals(action, selectedProposalIds);
+      setSelectedProposalIds([]);
+      onNotify(
+        action === "approve" ? "success" : "info",
+        action === "approve"
+          ? `已批量通过 ${res.resolved} 条提议（同步更新 ${res.syncedCards} 张飞书卡片）`
+          : `已批量拒绝 ${res.resolved} 条提议（同步更新 ${res.syncedCards} 张飞书卡片）`,
+      );
+      await Promise.all([loadMemories(), loadProposals()]);
+      onStatusChanged();
+    } catch (err) {
+      onNotify("error", err instanceof ApiError ? err.message : "批量审批失败");
+    } finally {
+      setBatchBusy(false);
     }
   }
 
@@ -386,6 +437,46 @@ export function MemoriesPage({
       {/* Pending Proposals */}
       {subTab === "pending" && (
         <div className="space-y-3">
+          {pending.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-200 bg-white px-4 py-2.5 text-xs dark:border-zinc-800 dark:bg-zinc-900/50">
+              <label className="inline-flex cursor-pointer items-center gap-2 text-zinc-600 dark:text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={selectedProposalIds.length === pending.length && pending.length > 0}
+                  onChange={(e) =>
+                    setSelectedProposalIds(e.target.checked ? pending.map((p) => p.id) : [])
+                  }
+                  className="h-3.5 w-3.5 rounded border-zinc-300"
+                />
+                <span>
+                  全选（已选 {selectedProposalIds.length} / {pending.length}）
+                </span>
+              </label>
+              {selectedProposalIds.length > 0 && (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={batchBusy}
+                    onClick={() => handleBatchProposals("reject")}
+                    className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 px-3 py-1 text-xs text-zinc-600 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                    <span>批量拒绝 ({selectedProposalIds.length})</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={batchBusy}
+                    onClick={() => handleBatchProposals("approve")}
+                    className="inline-flex items-center gap-1 rounded-lg bg-zinc-900 px-3 py-1 text-xs font-medium text-white hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900"
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                    <span>批量通过 ({selectedProposalIds.length})</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
           {pending.length === 0 ? (
             <div className="rounded-xl border border-dashed border-zinc-200 bg-white py-14 text-center dark:border-zinc-800 dark:bg-zinc-900/40">
               <p className="text-sm text-zinc-500 dark:text-zinc-400">当前没有待审批的记忆提议</p>
@@ -393,12 +484,23 @@ export function MemoriesPage({
           ) : (
             pending.map((p) => {
               const isEditing = editingProposalId === p.id;
+              const isSelected = selectedProposalIds.includes(p.id);
               return (
                 <div
                   key={p.id}
-                  className="rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900/50"
+                  className={`rounded-xl border bg-white p-4 transition-colors dark:bg-zinc-900/50 ${
+                    isSelected
+                      ? "border-zinc-900 dark:border-zinc-300"
+                      : "border-zinc-200 dark:border-zinc-800"
+                  }`}
                 >
                   <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
+                    <input
+                      type="checkbox"
+                      checked={isSelected}
+                      onChange={() => toggleProposalSelection(p.id)}
+                      className="h-3.5 w-3.5 cursor-pointer rounded border-zinc-300"
+                    />
                     <span className="font-mono text-zinc-400">#{p.id}</span>
                     <span className="font-medium text-zinc-900 dark:text-zinc-100">
                       {formatUserLabel(p.userOpenId, p.userName)}

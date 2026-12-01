@@ -7,6 +7,8 @@ export type RepositorySyncResult = {
   branch: string;
   changedFiles: SyncedFile[];
   deletedFiles: string[];
+  /** Optional hook to persist the synced commit marker only after downstream DB commit succeeds. */
+  commitSyncState?: () => void;
 };
 
 export type GrepMatch = {
@@ -40,7 +42,11 @@ export type ReadRepoFileResult = {
 };
 
 export type RepositorySyncPort = {
-  sync(repository: string): Promise<RepositorySyncResult>;
+  sync(
+    repository: string,
+    options?: { deferMarkerCommit?: boolean },
+  ): Promise<RepositorySyncResult>;
+  removeClone?(repository: string): void;
   listFiles?(
     repository: string,
     pathPrefix?: string,

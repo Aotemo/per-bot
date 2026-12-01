@@ -3,12 +3,15 @@ package docparse
 import (
 	"bytes"
 	"compress/zlib"
+	"errors"
 	"io"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 )
+
+const MaxIndexableTextBytes = 512 * 1024
 
 var supportedExtensions = map[string]struct{}{
 	".md": {}, ".mdx": {}, ".markdown": {},
@@ -40,6 +43,25 @@ func ExtractDocumentText(fileName string, data []byte) string {
 		return extractPDFText(data)
 	}
 	return string(data)
+}
+
+// ValidateExtractedText mirrors isIndexableTextContent in src/knowledge/documents.ts.
+func ValidateExtractedText(content string) error {
+	if strings.TrimSpace(content) == "" {
+		return errors.New("文档无可索引的文本内容（若为纯图片扫描版 PDF，请先 OCR 转换）")
+	}
+	if len(content) > MaxIndexableTextBytes {
+		return errors.New("提取后的文档文本超过 512KB 上限，请拆分后上传")
+	}
+	if strings.ContainsRune(content, '\x00') {
+		return errors.New("检测到二进制内容，无法作为文本文档索引")
+	}
+	lines := strings.Split(content, "\n")
+	avgLineLen := float64(len(content)) / float64(max(1, len(lines)))
+	if len(content) > 4000 && avgLineLen > 600 {
+		return errors.New("文档疑似压缩/单行混淆内容，跳过索引")
+	}
+	return nil
 }
 
 func extractPDFText(data []byte) string {

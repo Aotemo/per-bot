@@ -40,9 +40,11 @@ export function openStorage(path: string): Storage {
       topic_id TEXT PRIMARY KEY,
       chat_id TEXT NOT NULL,
       chat_type TEXT NOT NULL,
+      title TEXT,
       created_at INTEGER NOT NULL,
       last_message_at INTEGER NOT NULL,
       last_extracted_at INTEGER,
+      last_extracted_message_id INTEGER,
       summary TEXT,
       summary_until_message_id INTEGER
     );
@@ -80,6 +82,7 @@ export function openStorage(path: string): Storage {
       file_path TEXT,
       content TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'pending',
+      card_id TEXT,
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     );
@@ -157,6 +160,25 @@ export function openStorage(path: string): Storage {
 
     CREATE INDEX IF NOT EXISTS idx_memory_proposals_status
       ON memory_proposals(status, expires_at);
+
+    CREATE TABLE IF NOT EXISTS escalations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      topic_id TEXT NOT NULL,
+      chat_id TEXT NOT NULL,
+      chat_type TEXT NOT NULL,
+      message_id TEXT,
+      asker_open_id TEXT NOT NULL,
+      asker_name TEXT,
+      question TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'open',
+      resolution_note TEXT,
+      created_at INTEGER NOT NULL,
+      resolved_at INTEGER
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_escalations_status
+      ON escalations(status, created_at);
   `);
 
   const conversationColumns = new Set(
@@ -169,6 +191,21 @@ export function openStorage(path: string): Storage {
   }
   if (!conversationColumns.has("summary_until_message_id")) {
     db.exec("ALTER TABLE conversations ADD COLUMN summary_until_message_id INTEGER");
+  }
+  if (!conversationColumns.has("last_extracted_message_id")) {
+    db.exec("ALTER TABLE conversations ADD COLUMN last_extracted_message_id INTEGER");
+  }
+  if (!conversationColumns.has("title")) {
+    db.exec("ALTER TABLE conversations ADD COLUMN title TEXT");
+  }
+
+  const documentColumns = new Set(
+    (db.prepare("PRAGMA table_info(documents)").all() as Array<{ name: string }>).map(
+      (column) => column.name,
+    ),
+  );
+  if (!documentColumns.has("card_id")) {
+    db.exec("ALTER TABLE documents ADD COLUMN card_id TEXT");
   }
 
   const indexJobColumns = new Set(

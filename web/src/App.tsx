@@ -5,6 +5,7 @@ import { LoginScreen } from "./components/LoginScreen";
 import { ToastContainer, type ToastMessage } from "./components/Toast";
 import { ConfigPage } from "./pages/ConfigPage";
 import { ConversationsPage } from "./pages/ConversationsPage";
+import { EscalationsPage } from "./pages/EscalationsPage";
 import { KnowledgePage } from "./pages/KnowledgePage";
 import { MemoriesPage } from "./pages/MemoriesPage";
 import type { AuthStatus, SystemStatus } from "./types/api";
@@ -13,6 +14,8 @@ export function App() {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [activeTab, setActiveTab] = useState<NavTab>("memories");
   const [memorySubTab, setMemorySubTab] = useState<"active" | "pending" | "history">("active");
+  const [initialTopicId, setInitialTopicId] = useState<string | null>(null);
+  const [configDirty, setConfigDirty] = useState(false);
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const nextToastId = useRef(1);
@@ -102,8 +105,16 @@ export function App() {
       <Layout
         activeTab={activeTab}
         onTabChange={(tab) => {
+          if (tab === activeTab) return;
+          if (activeTab === "config" && configDirty) {
+            if (!window.confirm("配置页面有未保存的修改，确定放弃并切换页面吗？")) {
+              return;
+            }
+            setConfigDirty(false);
+          }
           setActiveTab(tab);
           if (tab !== "memories") setMemorySubTab("active");
+          if (tab !== "conversations") setInitialTopicId(null);
         }}
         status={status}
         onRefreshStatus={() => void loadStatus()}
@@ -124,6 +135,7 @@ export function App() {
             botOnline={status?.botOnline ?? false}
             onNotify={notify}
             onStatusChanged={() => void loadStatus()}
+            onDirtyChange={setConfigDirty}
           />
         )}
         {activeTab === "knowledge" && (
@@ -136,11 +148,23 @@ export function App() {
         {activeTab === "conversations" && (
           <ConversationsPage
             botOnline={status?.botOnline ?? false}
+            initialTopicId={initialTopicId}
             onNotify={notify}
             onJumpToPendingProposals={() => {
               setMemorySubTab("pending");
               setActiveTab("memories");
               void loadStatus();
+            }}
+          />
+        )}
+        {activeTab === "escalations" && (
+          <EscalationsPage
+            ownerOpenId={status?.ownerOpenId ?? ""}
+            onNotify={notify}
+            onStatusChanged={() => void loadStatus()}
+            onOpenConversation={(topicId) => {
+              setInitialTopicId(topicId);
+              setActiveTab("conversations");
             }}
           />
         )}
