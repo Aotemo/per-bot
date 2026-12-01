@@ -55,6 +55,12 @@ function defaultRunCommand(
       }
       settled = true;
       child.kill("SIGTERM");
+      const killTimer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+        }
+      }, 5_000);
+      killTimer.unref?.();
       reject(new Error(`${command} timed out after ${timeoutMs}ms`));
     }, timeoutMs);
 
